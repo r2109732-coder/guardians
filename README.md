@@ -20,6 +20,8 @@ You need [MSYS2](https://www.msys2.org/) with the UCRT64 toolchain and zlib (`pa
 
 ## Running
 
+You need Windows 10 or 11 (64-bit), a graphics card with Direct3D 12, and the Microsoft Visual C++ Redistributables (x64) for Visual Studio 2012 and 2015-2022, which the game's own code uses.
+
 Start `Guardians.exe` and choose your game folder in the launcher: the folder that holds `Mount\game_Release.exe` and `EmbeddedXvd\`. Settings are kept in `data\guardians.ini`, and logs in `data\logs\`.
 
 ## License
