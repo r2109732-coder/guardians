@@ -1,0 +1,29 @@
+# Guardians
+
+A Windows host and graphics engine that runs the Xbox One version of Halo 5: Guardians on PC, from your own copy of the game.
+
+- `guardians-host` is the program (`Guardians.exe`). It contains the launcher, a loader for the game's executable and DLLs, and the parts of the console system the game uses: the app model, title memory, storage and saves, users, controllers, audio (the audio processor and XMA decoding) and Xbox Live stubs for offline play.
+- `guardians-engine` is the graphics engine (`guardians-engine.dll`). It implements the console's Direct3D 11.X on Direct3D 12, rewrites the console's shaders and untiles textures with the layout library from the game's own files.
+
+Work in progress: the title screen, menus, saves, cinematics and the first campaign mission run, with sound.
+
+No game files, console files or keys are included in this repository, and none are downloaded. You need your own copy of the game.
+
+## Building
+
+You need [MSYS2](https://www.msys2.org/) with the UCRT64 toolchain and zlib (`pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib`).
+
+1. `guardians-host/src/build.sh` builds `guardians-host.exe`.
+2. `guardians-engine/src/build.sh` builds `guardians-engine.dll`.
+3. Optional, for in-game sounds that use XMA: unpack the FFmpeg 9.0.2 source into `third_party/ffmpeg-9.0.2` and run `third_party/build-ffmpeg.sh`. It builds a minimal LGPL FFmpeg with only the XMA decoders.
+4. `guardians-host/make_package.ps1 -Dest <folder>` puts it all together: `Guardians.exe`, `guardians-engine.dll` and, if built, FFmpeg's DLLs in `data\bin`.
+
+## Running
+
+Start `Guardians.exe` and choose your game folder in the launcher: the folder that holds `Mount\game_Release.exe` and `EmbeddedXvd\`. Settings are kept in `data\guardians.ini`, and logs in `data\logs\`.
+
+## License
+
+MIT (see `LICENSE`). The license covers this project's code only: it does not cover the game, the console files loaded from your copy of the game, or FFmpeg.
+
+This project is not affiliated with Microsoft or 343 Industries.

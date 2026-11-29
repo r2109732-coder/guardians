@@ -1,0 +1,284 @@
+// gx_query.inl - the game's occlusion queries, counted on the GPU. The game asks whether things are visible (Begin /
+// End of OCCLUSION and OCCLUSION_PREDICATE queries around their depth-only draws) and reads the answers with GetData;
+// before, GetData answered "visible" at once and the lights of distant ships (small glowing orbs) showed through
+// rocks, drop pods and the player's gun - the game fades those lights by the counts it reads.
+// Each query has a slot in one D3D12 occlusion query heap. Results are resolved into a buffer in video memory in
+// batches (runs of slots) when the list closes (one resolve per End made the GPU wait for each query: ~2 ms a frame),
+// and the used part is copied into a readback buffer: GetData answers once the GPU is past that submission, S_FALSE
+// until then (as on the console). A query whose Begin and End fall into different command lists answers "visible".
+// The game overlaps its queries (a count around a whole depth pass, a predicate per object inside it); overlapping
+// D3D12 occlusion queries count wrong on this hardware, so they never overlap here: the ones counting end when another
+// begins and answer "visible", the new (innermost) one counts alone.
+// Only COUNT queries (OCCLUSION) get the GPU's answer; PREDICATES (OCCLUSION_PREDICATE) answer "visible" as before,
+// and GPU predication (SetPredication: draws skipped when their predicate counted nothing) is built but OFF. Some of
+// D3D12's counts are 0 where the console's are not: with predicates answered, terrain the game culls by them went
+// missing (the snow floor at the bottom of the cliff, a patch under a rock arch) and with GPU predication half the
+// helmet visor. The lights are faded by counts, so they stay hidden (checked twice at the same spots).
+// GUARDIANS_QUERIES=6 (the default): counts real; 0: the old answers; 1 (test): predicates real too; 5: + predication;
+// 4: predication only; 2: overlapping ones uncounted. Included by gx_render.inl after gfx_submit.
+static const UINT OQ_CAP = 1u << 16;
+static struct OcclusionQueries {
+    int on = -1;
+    ID3D12QueryHeap *heap = NULL;
+    ID3D12Resource *pred = NULL, *rb = NULL;     // video memory (predication) / readback (GetData), 8 bytes a slot
+    const volatile uint64_t *rb_map = NULL;
+    D3D12_RESOURCE_STATES pred_state = D3D12_RESOURCE_STATE_COPY_DEST;
+    std::vector<uint32_t> free_slots;
+    uint32_t next = 0;
+    std::vector<GxQuery *> active;               // begun in the open list, not ended yet
+    std::vector<std::pair<uint32_t, D3D12_QUERY_TYPE>> unresolved;   // ended in the open list, not resolved yet
+    std::vector<uint8_t> pending = std::vector<uint8_t>(OQ_CAP);     // (by slot: in unresolved)
+    uint64_t resolves = 0, flushes = 0;
+    uint64_t begun = 0, ended = 0, split = 0, overlapped = 0, predicated = 0, get_ready = 0, get_pending = 0;
+} OQ;
+// GUARDIANS_QUERY_TRACE=<s> (diagnostic): one frame from that time on, every query event and draw in order, written to
+// data\logs\query-trace.txt (B begin, E end, P predication set, G GetData answer, D draw)
+static FILE *g_qt_file;
+static uint64_t g_qt_frame = ~0ull;
+static std::vector<std::pair<int32_t, int>> g_qt_slots;   // (slot, 1 = count query) ended in the traced frame
+static const volatile uint64_t *g_qt_rb;
+static bool qt_on() {
+    static int armed = -1;
+    static double at = 0;
+    if (armed < 0) { char v[16]; armed = env_get("GUARDIANS_QUERY_TRACE", v, sizeof v) ? 1 : 0; if (armed) at = atof(v); }
+    if (armed == 1 && now_s() >= at) {
+        armed = 2;
+        g_qt_frame = G.frames + 1;
+        g_qt_file = _wfopen((std::wstring(g_dir) + L"data\\logs\\query-trace.txt").c_str(), L"w");
+        hlog("own: query trace: frame %llu to data\\logs\\query-trace.txt", (unsigned long long)g_qt_frame);
+    }
+    if (armed == 2 && G.frames > g_qt_frame && g_qt_file) { fclose(g_qt_file); g_qt_file = NULL; armed = 3; hlog("own: query trace written"); }
+    if (armed == 3 && G.frames > g_qt_frame + 6 && g_qt_rb) {   // the traced frame's results, once the GPU is well past it
+        armed = 4;
+        std::string t;
+        int zero = 0;
+        for (auto &x : g_qt_slots) {
+            uint64_t v = g_qt_rb[x.first];
+            if (!v) zero++;
+            char b[48];
+            snprintf(b, sizeof b, " %d%s=%llu", x.first, x.second ? "c" : "", (unsigned long long)v);
+            if (t.size() < 1800) t += b;
+        }
+        hlog("own: query trace: the traced frame's %zu results (%d zero):%s", g_qt_slots.size(), zero, t.c_str());
+    }
+    return g_qt_file && G.frames == g_qt_frame;
+}
+static void qt(const char *fmt, ...) {
+    if (!qt_on()) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(g_qt_file, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_qt_file);
+}
+static bool oq_on() {
+    if (OQ.on < 0) { char v[8]; OQ.on = env_get("GUARDIANS_QUERIES", v, sizeof v) && v[0] >= '0' && v[0] <= '7' ? v[0] - '0' : 0; }   // 0 (default): the old answers; 6: counts real; 1: all GetData real, 5: + predication, 4: predication only, 2: overlaps uncounted (tests)
+    return OQ.on > 0;
+}
+static bool oq_kind(const GxQuery *q) { return q->desc.Query == D3D11_QUERY_OCCLUSION || q->desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE; }
+static D3D12_QUERY_TYPE oq_type(const GxQuery *q) {
+    return q->desc.Query == D3D11_QUERY_OCCLUSION ? D3D12_QUERY_TYPE_OCCLUSION : D3D12_QUERY_TYPE_BINARY_OCCLUSION;
+}
+static bool oq_init() {                          // (G.lock held)
+    if (OQ.heap) return true;
+    if (!oq_on() || !G.d3d) return false;
+    D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, OQ_CAP, 0};
+    if (FAILED(G.d3d->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&OQ.heap))) { OQ.heap = NULL; OQ.on = 0; return false; }
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = (UINT64)OQ_CAP * 8; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_HEAP_PROPERTIES dh = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_HEAP_PROPERTIES rh = {D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    void *m = NULL;
+    if (FAILED(G.d3d->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, __uuidof(ID3D12Resource), (void **)&OQ.pred)) ||
+        FAILED(G.d3d->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, __uuidof(ID3D12Resource), (void **)&OQ.rb)) ||
+        FAILED(OQ.rb->Map(0, NULL, &m)) || !m) {
+        hlog("own: occlusion queries: the query heap's buffers could not be made: off");
+        OQ.on = 0;
+        return false;
+    }
+    OQ.rb_map = (const volatile uint64_t *)m;
+    hlog("own: occlusion queries and predication on the GPU (%u slots)", OQ_CAP);
+    return true;
+}
+static void oq_pred_state(DList *l, D3D12_RESOURCE_STATES want) {
+    if (OQ.pred_state == want) return;
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = OQ.pred;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = OQ.pred_state;
+    b.Transition.StateAfter = want;
+    l->ResourceBarrier(1, &b);
+    OQ.pred_state = want;
+}
+// the ended queries' results into the predication buffer: sorted, in runs of neighbouring slots of one type
+static void oq_resolve_pending(DList *l) {
+    if (OQ.unresolved.empty()) return;
+    std::sort(OQ.unresolved.begin(), OQ.unresolved.end());
+    oq_pred_state(l, D3D12_RESOURCE_STATE_COPY_DEST);
+    size_t i = 0, n = OQ.unresolved.size();
+    while (i < n) {
+        uint32_t start = OQ.unresolved[i].first;
+        D3D12_QUERY_TYPE t = OQ.unresolved[i].second;
+        size_t j = i + 1;
+        while (j < n && OQ.unresolved[j].second == t && OQ.unresolved[j].first <= OQ.unresolved[j - 1].first + 1) j++;
+        uint32_t end = OQ.unresolved[j - 1].first + 1;
+        l->ResolveQueryData(OQ.heap, t, start, end - start, OQ.pred, (UINT64)start * 8);
+        OQ.resolves++;
+        i = j;
+    }
+    for (auto &u : OQ.unresolved) OQ.pending[u.first] = 0;
+    OQ.unresolved.clear();
+    OQ.flushes++;
+}
+// a submission is about to close the open list: queries still active there are ended in it (a D3D12 query lives in
+// one list); their results count as visible
+static void oq_list_closing(DList *l) {
+    for (GxQuery *q : OQ.active) {
+        if (q->oq_list == G.list_gen && q->oq_active) {
+            l->EndQuery(OQ.heap, oq_type(q), (UINT)q->oq_slot);
+            q->oq_active = false;
+            q->oq_split = true;
+            OQ.split++;
+        }
+    }
+    OQ.active.clear();
+    oq_resolve_pending(l);
+    if (OQ.next) {                                // the results for GetData (the predicate buffer's state carries over: lists are played in order)
+        oq_pred_state(l, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        l->CopyBufferRegion(OQ.rb, 0, OQ.pred, 0, (UINT64)OQ.next * 8);
+    }
+}
+static void rd_query_begin(GxContext *c, GxQuery *q) {
+    if (!q || !oq_kind(q) || !ctx_live(c)) return;
+    std::lock_guard<std::mutex> lk(G.lock);
+    if (!oq_init()) return;
+    if (q->oq_slot < 0) {
+        if (!OQ.free_slots.empty()) { q->oq_slot = (int32_t)OQ.free_slots.back(); OQ.free_slots.pop_back(); }
+        else if (OQ.next < OQ_CAP) q->oq_slot = (int32_t)OQ.next++;
+        else return;                              // (all slots in use: this one stays "visible")
+    }
+    DList *l = gfx_list();
+    if (q->oq_active && q->oq_list == G.list_gen) {   // begun twice: the first ends
+        l->EndQuery(OQ.heap, oq_type(q), (UINT)q->oq_slot);
+        q->oq_active = false;
+        for (size_t i = 0; i < OQ.active.size(); i++) if (OQ.active[i] == q) { OQ.active[i] = OQ.active.back(); OQ.active.pop_back(); break; }
+    }
+    // Other queries may be counting: the game overlaps them (a count query around a whole depth pass, a predicate per
+    // object inside it). Overlapping D3D12 occlusion queries count wrong on this hardware (the outer count read 0 after
+    // hundreds of draws, most predicates 0: their objects' colour draws were skipped - the missing snow floor at the
+    // bottom of the cliff). So they never overlap here: the ones counting end now and answer "visible" (as all did before
+    // queries were counted), and the new one - the per-object predicate that decides what is drawn - counts alone.
+    // GUARDIANS_QUERIES=2 (test): the new one is not counted instead.
+    if (!OQ.active.empty()) {
+        OQ.overlapped++;
+        if (OQ.on == 2) { q->oq_active = false; q->oq_split = true; q->oq_issued = true; return; }
+        for (GxQuery *o : OQ.active) {
+            if (o->oq_list == G.list_gen && o->oq_active) l->EndQuery(OQ.heap, oq_type(o), (UINT)o->oq_slot);
+            o->oq_active = false;
+            o->oq_split = true;
+            o->oq_issued = true;
+        }
+        OQ.active.clear();
+    }
+    qt("B %d %s active-others %zu ctx %p", q->oq_slot, q->desc.Query == D3D11_QUERY_OCCLUSION ? "count" : "pred", OQ.active.size(), (void *)c);
+    l->BeginQuery(OQ.heap, oq_type(q), (UINT)q->oq_slot);
+    q->oq_active = true;
+    q->oq_list = G.list_gen;
+    OQ.active.push_back(q);
+    OQ.begun++;
+}
+static void rd_query_end(GxContext *c, GxQuery *q) {
+    if (!q || !oq_kind(q) || !ctx_live(c)) return;
+    std::lock_guard<std::mutex> lk(G.lock);
+    if (!OQ.heap || q->oq_slot < 0) return;
+    bool same = q->oq_active && q->oq_list == G.list_gen && G.open;
+    qt("E %d%s", q->oq_slot, same ? "" : " (not counting: split)");
+    if (qt_on() && same) { g_qt_slots.push_back({q->oq_slot, q->desc.Query == D3D11_QUERY_OCCLUSION}); g_qt_rb = OQ.rb_map; }
+    q->oq_active = false;
+    if (!same) {                                  // begun in an earlier list (ended there at its submission), or never begun
+        q->oq_split = true;
+        q->oq_issued = true;
+        q->oq_fence = 0;
+        return;
+    }
+    DList *l = gfx_list();
+    D3D12_QUERY_TYPE t = oq_type(q);
+    UINT s = (UINT)q->oq_slot;
+    l->EndQuery(OQ.heap, t, s);
+    if (!OQ.pending[s]) { OQ.pending[s] = 1; OQ.unresolved.push_back({s, t}); }   // (ended twice in this list: resolved once)
+    q->oq_split = false;
+    q->oq_issued = true;
+    q->oq_fence = G.submitted + 1;                // the open list's submission
+    for (size_t i = 0; i < OQ.active.size(); i++) if (OQ.active[i] == q) { OQ.active[i] = OQ.active.back(); OQ.active.pop_back(); break; }
+    OQ.ended++;
+}
+// GetData of an occlusion query: S_OK with the result once the GPU is past its End, S_FALSE until then (submitting the
+// open list unless the game said DONOTFLUSH); never issued or split: visible
+static HRESULT rd_query_get(GxQuery *q, void *data, UINT size, UINT flags) {
+    uint64_t v = 1;
+    if (OQ.on == 7) {                                 // (test) counts 0, predicates "visible": what the game hides by counts
+        if (q->desc.Query == D3D11_QUERY_OCCLUSION) { if (size >= 8) *(UINT64 *)data = 0; } else if (size >= 4) *(BOOL *)data = TRUE;
+        return S_OK;
+    }
+    if (OQ.on == 4 || (OQ.on == 6 && q->desc.Query != D3D11_QUERY_OCCLUSION)) {   // (6, the default: predicates answer "visible")
+        if (q->desc.Query == D3D11_QUERY_OCCLUSION) { if (size >= 8) *(UINT64 *)data = 1; } else if (size >= 4) *(BOOL *)data = TRUE;
+        return S_OK;
+    }
+    bool flush = false, pending = false;
+    {
+        std::lock_guard<std::mutex> lk(G.lock);
+        bool visible_answer = !OQ.heap || q->oq_slot < 0 || !q->oq_issued || q->oq_split;
+        if (!visible_answer) {
+            if (G.fence->GetCompletedValue() < q->oq_fence) {
+                flush = !(flags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && q->oq_fence > G.submitted;
+                pending = true;
+                OQ.get_pending++;
+            } else {
+                v = OQ.rb_map[q->oq_slot];
+                OQ.get_ready++;
+            }
+        }
+    }
+    if (pending) {
+        qt("G %d pending%s", q->oq_slot, flush ? " (flush)" : "");
+        if (flush) rd_flush();
+        return S_FALSE;
+    }
+    qt("G %d -> %llu", q->oq_slot, (unsigned long long)v);
+    if (q->desc.Query == D3D11_QUERY_OCCLUSION) { if (size >= 8) *(UINT64 *)data = v; }
+    else if (size >= 4) *(BOOL *)data = v != 0;
+    return S_OK;
+}
+// the game's draw under SetPredication: predicated on the GPU (before the draw: set; after it: cleared)
+static bool oq_predicate_begin(DList *l, const GxQuery *q, BOOL value) {
+
+    if (!q || !OQ.heap || q->oq_slot < 0 || !q->oq_issued || q->oq_split || (OQ.on != 4 && OQ.on != 5)) return false;   // (GPU predication: tests only, see the top)
+    if (q->oq_fence == G.submitted + 1 && q->oq_active) return false;   // (still being counted: draw)
+    if (!OQ.unresolved.empty()) oq_resolve_pending(l);
+    oq_pred_state(l, D3D12_RESOURCE_STATE_PREDICATION);
+    // D3D11: skipped when the predicate's result equals PredicateValue (FALSE: skipped when nothing passed)
+    l->SetPredication(OQ.pred, (UINT64)q->oq_slot * 8, value ? D3D12_PREDICATION_OP_NOT_EQUAL_ZERO : D3D12_PREDICATION_OP_EQUAL_ZERO);
+    OQ.predicated++;
+    return true;
+}
+static void oq_predicate_end(DList *l) { l->SetPredication(NULL, 0, D3D12_PREDICATION_OP_EQUAL_ZERO); }
+static void oq_forget(GxQuery *q) {               // (the query object goes; its slot can be used again)
+    if (q->oq_slot < 0) return;
+    std::lock_guard<std::mutex> lk(G.lock);
+    for (size_t i = 0; i < OQ.active.size(); i++) if (OQ.active[i] == q) { OQ.active[i] = OQ.active.back(); OQ.active.pop_back(); break; }
+    OQ.free_slots.push_back((uint32_t)q->oq_slot);
+    q->oq_slot = -1;
+}
+static void oq_status() {                         // the status thread, every 10 s
+    if (!OQ.heap) return;
+    static uint64_t last[6];
+    uint64_t now[6] = {OQ.begun, OQ.ended, OQ.split, OQ.predicated, OQ.get_ready, OQ.get_pending};
+    if (!memcmp(now, last, sizeof now)) return;
+    hlog("own: occlusion queries: %llu begun, %llu ended (%llu across a submission: visible; %llu begun while others counted), %llu draws predicated, GetData %llu "
+         "ready / %llu not yet", (unsigned long long)OQ.begun, (unsigned long long)OQ.ended, (unsigned long long)OQ.split,
+         (unsigned long long)OQ.overlapped, (unsigned long long)OQ.predicated, (unsigned long long)OQ.get_ready, (unsigned long long)OQ.get_pending);
+    hlog("own: occlusion queries: results resolved in %llu runs at %llu points", (unsigned long long)OQ.resolves, (unsigned long long)OQ.flushes);
+    memcpy(last, now, sizeof now);
+}

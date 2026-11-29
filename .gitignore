@@ -1,0 +1,30 @@
+# Only the source is tracked. Everything else in this folder (game files, builds, test copies,
+# logs, captures, research notes) stays out: new files are ignored unless listed here.
+/*
+!/.gitignore
+!/README.md
+!/.gitattributes
+!/LICENSE
+
+!/guardians-host/
+/guardians-host/*
+!/guardians-host/src/
+!/guardians-host/make_package.ps1
+
+!/guardians-engine/
+/guardians-engine/*
+!/guardians-engine/src/
+
+!/third_party/
+/third_party/*
+!/third_party/build-ffmpeg.sh
+
+*.bak*
+*.exe
+*.dll
+*.o
+*.obj
+*.lib
+*.a
+*.log
+*.dmp
