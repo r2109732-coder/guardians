@@ -403,6 +403,68 @@ static HANDLE WINAPI f_FindFirstFileExA(LPCSTR path, FINDEX_INFO_LEVELS lvl, LPV
     return h;
 }
 
+// The C runtime's file calls (the game's fopen, _fsopen, fopen_s, _wfopen, rename, remove) get the console's paths too:
+// g:\deploy\any\flavor.xml (without it the game can't read its flavor - "Ill-formed flavor file" - and its content
+// path) and the UI's own files. They are mapped as CreateFileW's are, then Windows' ucrtbase does the call: the same C
+// runtime the game's fread / fclose go to, so the FILE pointers it gets back stay valid.
+static HMODULE crt_dll() { static HMODULE h = LoadLibraryExW(L"ucrtbase.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32); return h; }
+template <class T> static T crt_fn(const char *name) { return (T)(void *)GetProcAddress(crt_dll(), name); }
+typedef int *(__cdecl *errno_fn)();
+typedef FILE *(__cdecl *wfsopen_fn)(const wchar_t *, const wchar_t *, int);
+typedef int (__cdecl *wfopen_s_fn)(FILE **, const wchar_t *, const wchar_t *);
+typedef int (__cdecl *wrename_fn)(const wchar_t *, const wchar_t *);
+typedef int (__cdecl *wremove_fn)(const wchar_t *);
+static int crt_errno() { static errno_fn fn = crt_fn<errno_fn>("_errno"); return fn ? *fn() : 0; }
+static FILE *crt_wfsopen(const std::wstring &path, const std::wstring &mode, int share) {
+    static wfsopen_fn fn = crt_fn<wfsopen_fn>("_wfsopen");
+    return fn ? fn(path.c_str(), mode.c_str(), share) : NULL;
+}
+FILE *__cdecl files_fopen(const char *path, const char *mode) {
+    void *ra = __builtin_return_address(0);
+    std::wstring m = map_path(widen(path ? path : "").c_str());
+    FILE *f = crt_wfsopen(m, widen(mode ? mode : ""), 0x40);          // _SH_DENYNO, as fopen
+    note("fopen", m.c_str(), f != NULL, f ? 0 : (DWORD)crt_errno(), ra);
+    return f;
+}
+FILE *__cdecl files_fsopen(const char *path, const char *mode, int share) {
+    void *ra = __builtin_return_address(0);
+    std::wstring m = map_path(widen(path ? path : "").c_str());
+    FILE *f = crt_wfsopen(m, widen(mode ? mode : ""), share);
+    note("_fsopen", m.c_str(), f != NULL, f ? 0 : (DWORD)crt_errno(), ra);
+    return f;
+}
+int __cdecl files_fopen_s(FILE **out, const char *path, const char *mode) {
+    void *ra = __builtin_return_address(0);
+    static wfopen_s_fn fn = crt_fn<wfopen_s_fn>("_wfopen_s");
+    std::wstring m = map_path(widen(path ? path : "").c_str());
+    int r = fn ? fn(out, m.c_str(), widen(mode ? mode : "").c_str()) : 22;
+    note("fopen_s", m.c_str(), r == 0, (DWORD)r, ra);
+    return r;
+}
+FILE *__cdecl files_wfopen(const wchar_t *path, const wchar_t *mode) {
+    void *ra = __builtin_return_address(0);
+    std::wstring m = map_path(path);
+    FILE *f = crt_wfsopen(m, mode ? mode : L"", 0x40);
+    note("_wfopen", m.c_str(), f != NULL, f ? 0 : (DWORD)crt_errno(), ra);
+    return f;
+}
+int __cdecl files_rename(const char *from, const char *to) {
+    void *ra = __builtin_return_address(0);
+    static wrename_fn fn = crt_fn<wrename_fn>("_wrename");
+    std::wstring a = map_path(widen(from ? from : "").c_str()), b = map_path(widen(to ? to : "").c_str());
+    int r = fn ? fn(a.c_str(), b.c_str()) : -1;
+    note("rename", b.c_str(), r == 0, r ? (DWORD)crt_errno() : 0, ra);
+    return r;
+}
+int __cdecl files_remove(const char *path) {
+    void *ra = __builtin_return_address(0);
+    static wremove_fn fn = crt_fn<wremove_fn>("_wremove");
+    std::wstring m = map_path(widen(path ? path : "").c_str());
+    int r = fn ? fn(m.c_str()) : -1;
+    note("remove", m.c_str(), r == 0, r ? (DWORD)crt_errno() : 0, ra);
+    return r;
+}
+
 void *files_override(const char *name) {
     static const struct { const char *name; void *fn; } t[] = {
         {"CreateFileW", (void *)f_CreateFileW}, {"CreateFile2", (void *)f_CreateFile2}, {"CreateFileA", (void *)f_CreateFileA},

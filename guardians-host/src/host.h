@@ -54,5 +54,40 @@ void input_rec_start();                          // as the game starts: the reco
 void input_rec_flush();                          // before the process ends
 void input_rec_marker();                         // F8: a marker line and a screenshot
 extern volatile LONG64 g_presents;               // frames presented (modules.cpp)
+
+// kbm.cpp: the keyboard and mouse as the game's controller (keys and mouse buttons press its buttons, WASD and the mouse
+// move its sticks), and the in-game menu's hotkeys (F1, or Back + Start held on a controller)
+struct KbmPad { uint16_t buttons; uint8_t lt, rt; int16_t lx, ly, rx, ry; };    // XInput's layout and button bits
+enum : uint8_t { KT_BUTTON, KT_LT, KT_RT, KT_MOVE_F, KT_MOVE_B, KT_MOVE_L, KT_MOVE_R };
+enum : uint16_t { KC_WHEEL_UP = 0x101, KC_WHEEL_DOWN = 0x102 };                // codes past the virtual keys
+struct KbmAction {
+    const wchar_t *id;                           // its key in guardians.ini [controls]
+    const wchar_t *label;                        // what it does in the game's Default controller layout
+    const wchar_t *pad;                          // the controller's button or stick it works
+    uint8_t target;
+    uint16_t button;                             // XINPUT_GAMEPAD_* (target KT_BUTTON)
+    uint16_t def[2];                             // the default keys
+};
+extern const KbmAction g_kbm_actions[];
+extern const int g_kbm_count;
+uint16_t kbm_key(int action, int slot);          // slot 0 the key, 1 the alternate (0: none)
+std::wstring kbm_bind(int action, int slot, uint16_t code);   // 0 clears; a key bound elsewhere moves here (returns a note)
+void kbm_reset();
+int kbm_sensitivity();                           // 1-20
+void kbm_set_sensitivity(int v);
+bool kbm_invert_y();
+void kbm_set_invert_y(bool on);
+std::wstring kbm_key_name(uint16_t code);
+uint16_t kbm_code_from_key(WPARAM vk, LPARAM lp);  // WM_KEYDOWN's key, left and right Shift / Ctrl / Alt told apart
+bool kbm_reserved(uint16_t code);                // F1 and F8 stay ours
+void kbm_start(HWND game);                       // the input thread (raw mouse, the menu's hotkeys); not in test runs
+bool kbm_read(KbmPad *out);                      // the keyboard and mouse now, as a controller; false when not in play
+bool kbm_hides_cursor();                         // the game window hides the cursor (in play, in front, menu closed)
+void game_log_start(Image *game);                // game_log.cpp: GUARDIANS_GAME_LOG=1, the game's own log (diagnostic)
+// launcher.cpp: the menu over the game (Resume, the settings, Controls, Quit)
+void menu_open_in_game();
+bool menu_is_open();
+LONG menu_closed_count();                        // goes up each time the in-game menu closes
+HWND game_window();                              // appmodel.cpp
 void clockfind_start();                          // clockfind.cpp: GUARDIANS_FIND_CLOCK (diagnostic)
 void winrt_coll_selftest();                                  // winrt_coll.cpp

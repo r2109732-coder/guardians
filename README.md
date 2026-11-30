@@ -24,6 +24,12 @@ You need Windows 10 or 11 (64-bit), a graphics card with Direct3D 12, and the Mi
 
 Start `Guardians.exe` and choose the game's exe in the launcher (GAME EXE): the main program of your copy, in the folder with the game's DLLs and data. Its name and the folder names don't matter. The console's system files (`xg_x.dll`, usually in `EmbeddedXvd\Windows\System32\`) are found next to the game's folder or below the folder above it. Settings are kept in `data\guardians.ini`, and logs in `data\logs\`.
 
+### Controls
+
+- **Controllers:** any Xbox-type (XInput) controller, also one turned on after the game started. Others (DualSense, Steam Controller) work when the game is started from Steam, through Steam Input.
+- **Keyboard and mouse:** keys and mouse buttons press the controller's buttons, WASD or the arrow keys move, and the mouse turns the view. The defaults follow the game's Default controller layout: left mouse fires, right mouse aims, Space jumps, Q is the Thruster Pack, E and R are action and reload, the mouse wheel switches weapons, G throws a grenade, F melees, Left Shift sprints, Left Ctrl crouches, Tab is the scoreboard and Esc pauses. Change them on the launcher's Controls page.
+- **Menu:** F1, or Back + Start held for a second, opens the launcher's menu over the game (Resume, Controls, the settings, Quit game).
+
 ## License
 
 MIT (see `LICENSE`). The license covers this project's code only: it does not cover the game, the console files loaded from your copy of the game, or FFmpeg.

@@ -403,6 +403,13 @@ static BOOL WINAPI kx_TerminateProcess(HANDLE h, UINT code) {
     if (h == GetCurrentProcess() || GetProcessId(h) == GetCurrentProcessId()) game_stack(("TerminateProcess(" + std::to_string(code) + ")").c_str());
     return TerminateProcess(h, code);
 }
+// files.cpp: the C runtime's file calls with the console's paths mapped
+FILE *__cdecl files_fopen(const char *path, const char *mode);
+FILE *__cdecl files_fsopen(const char *path, const char *mode, int share);
+int __cdecl files_fopen_s(FILE **out, const char *path, const char *mode);
+FILE *__cdecl files_wfopen(const wchar_t *path, const wchar_t *mode);
+int __cdecl files_rename(const char *from, const char *to);
+int __cdecl files_remove(const char *path);
 typedef void (__cdecl *exit_t)(int);
 static HMODULE ucrt_mod() { static HMODULE h = LoadLibraryExW(L"ucrtbase.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32); return h; }
 static void __cdecl crt_exit(int c) { game_stack(("exit(" + std::to_string(c) + ")").c_str()); ((exit_t)(void *)GetProcAddress(ucrt_mod(), "exit"))(c); }
@@ -483,6 +490,12 @@ extern const Override g_overrides[] = {
     {"ucrtbase.dll", "abort", (void *)crt_abort},
     {"ucrtbase.dll", "terminate", (void *)crt_terminate},
     {"ucrtbase.dll", "_cexit", (void *)crt_cexit},
+    {"ucrtbase.dll", "fopen", (void *)files_fopen},          // the C runtime's file calls: the console's paths mapped
+    {"ucrtbase.dll", "_fsopen", (void *)files_fsopen},
+    {"ucrtbase.dll", "fopen_s", (void *)files_fopen_s},
+    {"ucrtbase.dll", "_wfopen", (void *)files_wfopen},
+    {"ucrtbase.dll", "rename", (void *)files_rename},
+    {"ucrtbase.dll", "remove", (void *)files_remove},
     {"etwplus.dll", "EtxRegister", (void *)etx_register},
     {"etwplus.dll", "EtxUnregister", (void *)etx_unregister},
     {"etwplus.dll", "EtxEventWrite", (void *)etx_event_write},

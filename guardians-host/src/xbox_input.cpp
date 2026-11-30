@@ -1,5 +1,6 @@
 // xbox_input.cpp - the console's input: Windows.Xbox.Input.Gamepad / Controller (statics, the gamepads, their readings)
-// over this PC's controllers (XInput: Xbox pads, and others through Steam Input). Test runs (GUARDIANS_BACKGROUND=1)
+// over this PC's controllers (XInput: Xbox pads, and others through Steam Input) and its keyboard and mouse (kbm.cpp),
+// as one pad. Test runs (GUARDIANS_BACKGROUND=1)
 // never read the player's controllers: they get one virtual pad driven by GUARDIANS_INPUT
 // ("<seconds>:<BUTTON>/<ms>,...", buttons A B X Y MENU VIEW UP DOWN LEFT RIGHT LB RB LS RS; sticks LX+ LX- LY+ LY- RX+
 // RX- RY+ RY-; triggers LT RT).
@@ -54,11 +55,16 @@ static void from_raw(PadState *s) {
     s->lt = s->raw_t[0] / 255.0f; s->rt = s->raw_t[1] / 255.0f;
     s->lx = stick(s->raw_s[0]); s->ly = stick(s->raw_s[1]); s->rx = stick(s->raw_s[2]); s->ry = stick(s->raw_s[3]);
 }
+static void pad_from_xinput(const XINPUT_GAMEPAD &gp, PadState *s);
 static bool read_xinput(int i, PadState *s) {
     load_xinput();
     XINPUT_STATE st = {};
     if (!x_get || x_get((DWORD)i, &st) != ERROR_SUCCESS) return false;
-    const WORD b = st.Gamepad.wButtons;
+    pad_from_xinput(st.Gamepad, s);
+    return true;
+}
+static void pad_from_xinput(const XINPUT_GAMEPAD &gp, PadState *s) {
+    const WORD b = gp.wButtons;
     uint32_t o = 0;
     if (b & XINPUT_GAMEPAD_START) o |= B_MENU;
     if (b & XINPUT_GAMEPAD_BACK) o |= B_VIEW;
@@ -75,11 +81,74 @@ static bool read_xinput(int i, PadState *s) {
     if (b & XINPUT_GAMEPAD_LEFT_THUMB) o |= B_LS;
     if (b & XINPUT_GAMEPAD_RIGHT_THUMB) o |= B_RS;
     s->buttons = o;
-    s->raw_t[0] = st.Gamepad.bLeftTrigger; s->raw_t[1] = st.Gamepad.bRightTrigger;
-    s->raw_s[0] = st.Gamepad.sThumbLX; s->raw_s[1] = st.Gamepad.sThumbLY;
-    s->raw_s[2] = st.Gamepad.sThumbRX; s->raw_s[3] = st.Gamepad.sThumbRY;
+    s->raw_t[0] = gp.bLeftTrigger; s->raw_t[1] = gp.bRightTrigger;
+    s->raw_s[0] = gp.sThumbLX; s->raw_s[1] = gp.sThumbLY;
+    s->raw_s[2] = gp.sThumbRX; s->raw_s[3] = gp.sThumbRY;
     from_raw(s);
-    return true;
+}
+// the keyboard and mouse (kbm.cpp) on top of the controller: buttons together, the further-pulled trigger, the sticks
+// added up
+static void add_kbm(PadState *s) {
+    KbmPad k;
+    if (!kbm_read(&k)) return;
+    XINPUT_GAMEPAD gp = {k.buttons, k.lt, k.rt, k.lx, k.ly, k.rx, k.ry};
+    PadState m;
+    pad_from_xinput(gp, &m);
+    s->buttons |= m.buttons;
+    for (int i = 0; i < 2; i++) s->raw_t[i] = std::max(s->raw_t[i], m.raw_t[i]);
+    for (int i = 0; i < 4; i++) s->raw_s[i] = (int16_t)std::clamp((int)s->raw_s[i] + m.raw_s[i], -32768, 32767);
+    from_raw(s);
+}
+// the in-game menu (launcher.cpp): the game reads an idle controller while it is open, and after it closes until every
+// button and trigger is let go, so the press that closed it doesn't reach the game
+static void hold_for_menu(PadState *s) {
+    static LONG seen_closed;
+    static bool waiting;
+    LONG c = menu_closed_count();
+    if (c != seen_closed) { seen_closed = c; waiting = true; }
+    if (menu_is_open()) { *s = PadState(); return; }
+    if (!waiting) return;
+    if (s->buttons || s->raw_t[0] > 30 || s->raw_t[1] > 30) *s = PadState();
+    else waiting = false;
+}
+// The game's one pad reads whichever XInput controller is connected, in any slot: the one it read last while that
+// stays connected, and another one as soon as that one is used while the last one sits idle. Slots that read as empty
+// are asked again once a second (XInputGetState on an empty slot is slow). So a controller turned on after the game
+// started works too: the game takes its pads when it starts and does not look for new ones.
+static volatile LONG g_xslot = -1;                       // the XInput slot the pad reads now (-1: none connected)
+static bool pad_idle(const PadState &s) {
+    auto moved = [](int16_t v) { return v > 8000 || v < -8000; };
+    return !s.buttons && s.raw_t[0] < 40 && s.raw_t[1] < 40 && !moved(s.raw_s[0]) && !moved(s.raw_s[1]) && !moved(s.raw_s[2]) && !moved(s.raw_s[3]);
+}
+static void read_any_xinput(PadState *out) {
+    static std::mutex m;
+    static bool connected[4];
+    static DWORD last_scan;
+    static bool scanned;
+    std::lock_guard<std::mutex> g(m);
+    DWORD now = GetTickCount();
+    bool scan = !scanned || now - last_scan >= 1000;
+    if (scan) { scanned = true; last_scan = now; }
+    int cur = g_xslot;
+    PadState s[4];
+    bool here[4] = {};
+    for (int i = 0; i < 4; i++) {
+        if (i != cur && !connected[i] && !scan) continue;
+        here[i] = read_xinput(i, &s[i]);
+        if (here[i] != connected[i]) {
+            connected[i] = here[i];
+            hlog("input: XInput controller %d %s", i, here[i] ? "connected" : "disconnected");
+        }
+    }
+    int next = cur >= 0 && here[cur] ? cur : -1;
+    for (int i = 0; i < 4; i++)
+        if (here[i] && i != next && (next < 0 || (!pad_idle(s[i]) && pad_idle(s[next])))) next = i;
+    if (next != cur) {
+        g_xslot = next;
+        if (next >= 0) hlog("input: the game's pad now reads XInput controller %d", next);
+        else hlog("input: no XInput controller connected: the game's pad reads as idle until one is");
+    }
+    *out = next >= 0 ? s[next] : PadState();
 }
 // the test pad's script
 // sticks and triggers too: LX+ LX- LY+ LY- RX+ RX- RY+ RY- (full deflection), LT RT (full pull)
@@ -496,7 +565,7 @@ void input_rec_marker() {
 // ---- objects
 struct Pad;
 static std::mutex g_lock;
-static std::vector<Pad *> g_pads;                        // index = XInput slot (test mode: one virtual pad)
+static std::vector<Pad *> g_pads;                        // the game's one pad (read_any_xinput; test mode: a virtual one)
 static WIfaceDesc d_gamepad = {"IGamepad", IID_IGamepad, 3};
 static WIfaceDesc d_controller = {"IController", IID_IController, 3};
 static WIfaceDesc d_reading = {"IGamepadReading", wguid("00000000-0000-0000-0000-000000000001"), 22};
@@ -508,7 +577,11 @@ static PadState read_pad(Pad *p) {
         std::lock_guard<std::mutex> g(g_rec_lock);
         ClockNow c = clock_tick(p->slot);
         if (test_mode()) { if (!replay_read(c, &s)) read_script(&s); }
-        else read_xinput(p->slot, &s);
+        else {
+            read_any_xinput(&s);
+            add_kbm(&s);
+            hold_for_menu(&s);
+        }
         rec_reading(p->slot, c, s);
     }
     static uint32_t last[4];
@@ -543,11 +616,12 @@ RD_F(lt, lt, 16) RD_F(rt, rt, 17) RD_F(lx, lx, 18) RD_F(ly, ly, 19) RD_F(rx, rx,
 struct Vibration { float left, right, left_trigger, right_trigger; };
 static HRESULT STDMETHODCALLTYPE gp_vibrate(void *s, const Vibration *v) {
     if (!v) return E_INVALIDARG;
-    Pad *p = wobj<Pad>(s);
     if (test_mode() || !x_set) return S_OK;
+    int slot = g_xslot;                                  // the controller the game's pad reads
+    if (slot < 0) return S_OK;
     auto lvl = [](float f) { return (WORD)(f <= 0 ? 0 : f >= 1 ? 65535 : f * 65535.0f); };
     XINPUT_VIBRATION xv = {lvl(v->left > v->left_trigger ? v->left : v->left_trigger), lvl(v->right > v->right_trigger ? v->right : v->right_trigger)};
-    x_set((DWORD)p->slot, &xv);
+    x_set((DWORD)slot, &xv);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE gp_reading(void *s, void **out) {
@@ -594,20 +668,16 @@ static Pad *make_pad(int slot) {
     wadd(p, d_controller);
     return p;
 }
-// the pads now: test mode one virtual pad; else every XInput slot with a controller (kept once seen, so the game's
-// objects stay valid; a pad that goes away reads as idle)
+// the pads: one, there from the game's start, connected controller or not (test mode: a virtual one; else it reads
+// whichever XInput controller is connected, read_any_xinput). Halo 5 here has one player.
 static void refresh_pads() {
     std::lock_guard<std::mutex> g(g_lock);
-    if (test_mode()) {
-        if (g_pads.empty()) { g_pads.push_back(make_pad(0)); hlog("input: test mode: one virtual pad (no real controller is read)"); }
-        return;
-    }
-    for (int i = 0; i < 4; i++) {
-        PadState s;
-        bool here = read_xinput(i, &s);
-        while ((int)g_pads.size() <= i) g_pads.push_back(nullptr);
-        if (here && !g_pads[i]) { g_pads[i] = make_pad(i); hlog("input: controller %d connected", i); }
-    }
+    if (!g_pads.empty()) return;
+    g_pads.push_back(make_pad(0));
+    if (test_mode()) { hlog("input: test mode: one virtual pad (no real controller is read)"); return; }
+    hlog("input: the game's pad reads whichever XInput controller is connected (also one turned on later)");
+    PadState s;
+    read_any_xinput(&s);                                 // logs the controllers connected now
 }
 static std::vector<uint64_t> pads_now() {
     refresh_pads();

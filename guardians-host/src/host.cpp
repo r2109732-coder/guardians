@@ -251,8 +251,10 @@ static LONG CALLBACK first_chance(EXCEPTION_POINTERS *e) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-// settings: data\guardians.ini (UTF-16), read once
+// settings: data\guardians.ini (UTF-16), read once (and again after each change). Locked: the in-game menu writes them
+// while the game's threads read them.
 static std::vector<std::pair<std::wstring, std::wstring>> g_ini;    // ("section/key" lower case, value)
+static std::recursive_mutex g_ini_lock;
 void reread_settings();
 static void read_ini() {
     std::wstring ini = g_dir + L"data\\guardians.ini";
@@ -284,6 +286,7 @@ static void read_ini() {
 std::wstring setting(const wchar_t *section, const wchar_t *key, const wchar_t *def) {
     std::wstring k = std::wstring(section) + L"/" + key;
     _wcslwr(&k[0]);
+    std::lock_guard<std::recursive_mutex> g(g_ini_lock);
     for (auto &kv : g_ini) if (kv.first == k) return kv.second;
     return def;
 }
@@ -301,6 +304,7 @@ static std::wstring ini_text() {
     return widen(std::string(b.begin(), b.begin() + got));
 }
 void set_setting(const wchar_t *section, const wchar_t *key, const std::wstring &value) {
+    std::lock_guard<std::recursive_mutex> g(g_ini_lock);
     std::wstring t = ini_text();
     std::vector<std::wstring> lines;
     for (size_t p = 0; p < t.size();) {
@@ -351,6 +355,7 @@ void set_setting(const wchar_t *section, const wchar_t *key, const std::wstring 
     reread_settings();
 }
 void reread_settings() {
+    std::lock_guard<std::recursive_mutex> g(g_ini_lock);
     g_ini.clear();
     read_ini();
 }
@@ -636,6 +641,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     clockfind_start();
     Image *game = load_image(narrow(g_exe));               // by its file name, whatever the player named it
     if (!game) { hlog("the game could not be loaded"); return 1; }
+    game_log_start(game);
     binder_summary();
     cxx_runtimes_know_our_images();
     winrt_coll_selftest();

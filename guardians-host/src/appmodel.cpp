@@ -222,9 +222,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_KEYDOWN:                                      // F8: a marker in the input recording (and a screenshot)
         if (wp == VK_F8 && !(lp & (1 << 30))) input_rec_marker();
         break;
+    case WM_SETCURSOR:                                    // in play the mouse turns the view: no cursor over the game
+        if (LOWORD(lp) == HTCLIENT && kbm_hides_cursor()) { SetCursor(NULL); return TRUE; }
+        break;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
+HWND game_window() { return g_hwnd; }
 static HWND make_window() {
     WNDCLASSEXW wc = {sizeof wc};
     wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -308,6 +312,7 @@ static HRESULT STDMETHODCALLTYPE app_run(void *, void *source) {
     hr = com_call(view, 6, wdefault(g_view_obj));            // IFrameworkView::Initialize(view)
     hlog("app: Initialize -> 0x%08lx", (unsigned long)hr);
     g_hwnd = make_window();
+    kbm_start(g_hwnd);                                       // the keyboard and mouse, the in-game menu's hotkeys
     Window *w = new Window();
     w->class_name = L"Windows.UI.Core.CoreWindow";
     wadd(w, d_win);
