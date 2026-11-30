@@ -1,5 +1,6 @@
 # Guardians
 
+[![Discord](https://img.shields.io/discord/1576816296270757978?label=Discord&logo=discord&logoColor=white&color=5865F2)](https://discord.gg/ZASPCKxqQz)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/r2109732)
 
 A Windows host and graphics engine that runs the Xbox One version of Halo 5: Guardians on PC, from your own copy of the game.
