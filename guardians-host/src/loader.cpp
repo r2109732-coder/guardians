@@ -1,5 +1,5 @@
-// loader.cpp - our PE loader for the game images (game_Release.exe and the package DLLs in Mount\, xg_x.dll in
-// EmbeddedXvd\Windows\System32\). Each image: mapped at its preferred base when free (relocated otherwise), registered
+// loader.cpp - our PE loader for the game images (the game's exe and the package DLLs in the package folder,
+// xg_x.dll in the system folder: EmbeddedXvd\Windows\System32\). Each image: mapped at its preferred base when free (relocated otherwise), registered
 // before its imports are bound (the package DLLs import each other), imports and delay-load imports bound now (game
 // images through us, everything else through binder.cpp), static TLS (tls.cpp), section protections, and its unwind
 // tables registered (exceptions and stack walks through code Windows did not load).
@@ -19,9 +19,9 @@ Image *find_image(uint64_t a) {
     return NULL;
 }
 static std::wstring image_path(const std::string &name) {
-    const wchar_t *dirs[] = {L"Mount\\", L"EmbeddedXvd\\Windows\\System32\\"};
-    for (const wchar_t *d : dirs) {
-        std::wstring p = g_game + d + widen(name);
+    for (const std::wstring *d : {&g_game, &g_sys}) {
+        if (d->empty()) continue;
+        std::wstring p = *d + widen(name);
         if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
     }
     return std::wstring();

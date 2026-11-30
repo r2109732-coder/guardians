@@ -21,9 +21,9 @@ static void note(const char *fn, const wchar_t *path, bool ok, DWORD err, void *
 }
 
 // The mapping:
-//   g:\  the title's package           -> <game>\Mount\
+//   g:\  the title's package           -> the package folder (g_game: the game exe's folder)
 //   t:\  the title's temporary storage -> data\titles\<title id>\tmp\
-//   relative paths are the package's   -> <game>\Mount\<path>
+//   relative paths are the package's   -> <package folder>\<path>
 // Other drive letters are this PC's own paths and stay as they are.
 static std::wstring make_title_dir() {
     std::wstring d;
@@ -35,7 +35,7 @@ static std::wstring make_title_dir() {
         CreateDirectoryW(d.c_str(), NULL);
         CreateDirectoryW((d + L"tmp").c_str(), NULL);
         CreateDirectoryW((d + L"saves").c_str(), NULL);
-        hlog("files: g:\\ is %sMount\\, t:\\ is %stmp\\", narrow(g_game).c_str(), narrow(d).c_str());
+        hlog("files: g:\\ is %s, t:\\ is %stmp\\", narrow(g_game).c_str(), narrow(d).c_str());
     }
     return d;
 }
@@ -50,7 +50,7 @@ std::wstring map_path(const wchar_t *p) {
     if (p[0] && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/' || p[2] == 0)) {
         wchar_t d = towlower(p[0]);
         const wchar_t *rest = p[2] ? p + 3 : p + 2;
-        if (d == L'g') return g_game + L"Mount\\" + rest;
+        if (d == L'g') return g_game + rest;
         if (d == L't') return title_dir() + L"tmp\\" + rest;
         return p;
     }
@@ -61,13 +61,13 @@ std::wstring map_path(const wchar_t *p) {
     if (colon && (colon[1] == L'\\' || colon[1] == L'/') && colon - p > 1 && colon - p < 16) {
         std::wstring root(p, colon - p);
         for (auto &c : root) c = towupper(c);
-        if (root == L"GAME") return g_game + L"Mount\\" + (colon + 2);
+        if (root == L"GAME") return g_game + (colon + 2);
         if (root == L"UPDATE") return title_dir() + L"update\\" + (colon + 2);
         static volatile LONG n;
         if (InterlockedIncrement(&n) <= 10) hlog("files: unknown root %s in %s", narrow(root).c_str(), narrow(p).c_str());
         return p;
     }
-    return g_game + L"Mount\\" + p;                            // relative: the package's
+    return g_game + p;                            // relative: the package's
 }
 
 // every open for writing is logged (the first 400): saves, checkpoints and the game's own files
@@ -109,7 +109,7 @@ static LONG64 g_io_total_reads, g_io_total_bytes;
 static FILE *g_io_trace;
 static volatile LONG g_io_slow_logged;
 static std::string io_short(const std::wstring &m) {
-    std::wstring root = g_game + L"Mount\\";
+    const std::wstring &root = g_game;
     if (m.size() > root.size() && !_wcsnicmp(m.c_str(), root.c_str(), root.size())) return narrow(m.substr(root.size()));
     return narrow(m);
 }

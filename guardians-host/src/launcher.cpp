@@ -1,5 +1,5 @@
 // launcher.cpp - our start screen. Before the game loads, a window over the game's own splash art (the player's copy:
-// Mount\SplashScreen_release.png) lists Play, the settings our host and engine use, and Quit. It runs on its own
+// SplashScreen_release.png next to the game's exe) lists Play, the settings our host and engine use, and Quit. It runs on its own
 // thread (COM there, so the game's main thread starts clean) and is driven by controller (XInput: D-pad / left stick,
 // A, B, Start), mouse (hover, click; hidden after 10 s without moving) or keyboard (arrows, Enter, Esc). The game
 // starts only from Play; "--play" on the command line, launcher=skip in the ini or a test run skips the screen.
@@ -42,18 +42,18 @@ struct L {
     int result = -1;                               // 1 play, 0 quit
     DWORD mouse_moved = 0;
     bool cursor_shown = true;
-    std::wstring display, hdr, peak, paper, folder, name, audio, res;
-    std::wstring note;                             // a message under the list (folder problems)
+    std::wstring display, hdr, peak, paper, exe, name, audio, res;
+    std::wstring note;                             // a message under the list (problems with the game's exe)
     float row_y0 = 0, row_h = 0, row_x0 = 0, row_x1 = 0;
 } S;
 
 std::wstring get(const wchar_t *sec, const wchar_t *key, const wchar_t *def) { return setting(sec, key, def); }
 
-bool game_folder_ok(const std::wstring &f) {
-    if (f.empty()) return false;
-    std::wstring d = f;
-    if (d.back() != L'\\') d += L'\\';
-    return GetFileAttributesW((d + L"Mount\\game_Release.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
+// the game's exe is set and there (host.cpp game_exe_setting, which also reads the older folder= setting)
+bool game_ok() { return !game_exe_setting().empty(); }
+std::wstring exe_folder(const std::wstring &e) {
+    size_t s = e.find_last_of(L"\\/");
+    return s == std::wstring::npos ? std::wstring() : e.substr(0, s + 1);
 }
 
 void load_values() {
@@ -61,7 +61,8 @@ void load_values() {
     S.hdr = get(TITLE, L"hdr", L"off");
     S.peak = get(L"launcher", L"hdr_peak", L"1000");
     S.paper = get(L"launcher", L"hdr_paper_white", L"200");
-    S.folder = get(TITLE, L"folder", L"");
+    S.exe = get(TITLE, L"exe", L"");
+    if (S.exe.empty()) S.exe = game_exe_setting();        // from the older folder= setting
     S.name = get(L"launcher", L"player_name", L"Player 1");
     S.audio = get(TITLE, L"audio", L"stereo");
     S.res = get(TITLE, L"resolution", L"4k");
@@ -69,14 +70,29 @@ void load_values() {
 
 int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-// a folder picker (on this thread: STA); accepts the folder that holds Mount\ or Mount\ itself
-void pick_folder() {
+void load_art();
+
+// the message when the game can't start yet, with GAME EXE selected
+void note_missing_game() {
+    S.sel = 5;
+    S.note = S.exe.empty() ? L"Choose your Halo 5: Guardians exe to play." : L"The game's exe is not there any more: choose it again.";
+}
+
+// a file picker (on this thread: STA) for the game's exe: any name, in any folder (the one with the game's DLLs and
+// data). Whatever exe is chosen is taken.
+void pick_exe() {
     IFileOpenDialog *d = NULL;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return;
     DWORD o = 0;
     d->GetOptions(&o);
-    d->SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    d->SetTitle(L"The Halo 5: Guardians folder (the one with Mount\\ in it)");
+    d->SetOptions(o | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+    COMDLG_FILTERSPEC types[] = {{L"Programs (*.exe)", L"*.exe"}, {L"All files", L"*.*"}};
+    d->SetFileTypes(2, types);
+    d->SetTitle(L"The Halo 5: Guardians exe (in the folder with the game's DLLs and data)");
+    if (!S.exe.empty()) {                              // start where the current one is
+        IShellItem *at = NULL;
+        if (SUCCEEDED(SHCreateItemFromParsingName(exe_folder(S.exe).c_str(), NULL, IID_PPV_ARGS(&at)))) { d->SetFolder(at); at->Release(); }
+    }
     if (SUCCEEDED(d->Show(S.wnd))) {
         IShellItem *it = NULL;
         if (SUCCEEDED(d->GetResult(&it))) {
@@ -84,14 +100,15 @@ void pick_folder() {
             if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) {
                 std::wstring f = p;
                 CoTaskMemFree(p);
-                if (!game_folder_ok(f) && f.size() > 6 && !_wcsicmp(f.c_str() + f.size() - 6, L"\\Mount")) f.resize(f.size() - 6);
-                if (game_folder_ok(f)) {
-                    set_setting(TITLE, L"folder", f);
-                    set_setting(L"launcher", L"game", L"0d174c79");
-                    S.folder = f;
-                    S.note.clear();
-                    hlog("launcher: game folder set to %s", narrow(f).c_str());
-                } else S.note = L"That folder has no Mount\\game_Release.exe.";
+                set_setting(TITLE, L"exe", f);
+                set_setting(L"launcher", L"game", L"0d174c79");
+                S.exe = f;
+                if (S.art) { S.art->Release(); S.art = nullptr; }
+                load_art();                                         // the new copy's splash art
+                std::wstring sys = find_system_files(exe_folder(f));
+                S.note = sys.empty() ? L"Found no xg_x.dll (EmbeddedXvd\\Windows\\System32) near the game: textures will be missing." : L"";
+                hlog("launcher: the game's exe set to %s (system files: %s)", narrow(f).c_str(),
+                     sys.empty() ? "not found" : narrow(sys).c_str());
             }
             it->Release();
         }
@@ -102,7 +119,7 @@ void pick_folder() {
 void build_rows() {
     S.rows.clear();
     S.rows.push_back({L"PLAY", nullptr, [](int) {
-        if (!game_folder_ok(S.folder)) { S.note = L"Choose the game folder first."; return; }
+        if (!game_ok()) { note_missing_game(); return; }
         S.result = 1;
     }, L"Start Halo 5: Guardians with these settings."});
     S.rows.push_back({L"DISPLAY", [] { return std::wstring(_wcsicmp(S.display.c_str(), L"windowed") ? L"Fullscreen" : L"Windowed"); },
@@ -132,15 +149,13 @@ void build_rows() {
             S.paper = std::to_wstring(v);
             set_setting(L"launcher", L"hdr_paper_white", S.paper);
         }, L"How bright white menus and the HUD are. Used with HDR on."});
-    S.rows.push_back({L"GAME FOLDER", [] {
-            if (S.folder.empty()) return std::wstring(L"Not set");
-            std::wstring f = S.folder;
-            while (!f.empty() && (f.back() == L'\\' || f.back() == L'/')) f.pop_back();
-            size_t b = f.find_last_of(L"\\/");
-            return b == std::wstring::npos ? f : f.substr(b + 1);
+    S.rows.push_back({L"GAME EXE", [] {
+            if (S.exe.empty()) return std::wstring(L"Not set");
+            size_t b = S.exe.find_last_of(L"\\/");
+            return b == std::wstring::npos ? S.exe : S.exe.substr(b + 1);
         },
-        [](int) { pick_folder(); },
-        L"Your Halo 5: Guardians folder (the one with Mount\\ in it). Press A to choose it."});
+        [](int) { pick_exe(); },
+        L"The exe of your copy of Halo 5: Guardians, in the folder with the game's DLLs and data. Press A to choose it."});
     S.rows.push_back({L"QUIT", nullptr, [](int) { S.result = 0; }, L"Close without playing."});
 }
 
@@ -159,13 +174,12 @@ IDWriteTextFormat *font(const wchar_t *family, float size, DWRITE_FONT_WEIGHT w,
 
 void load_art() {
     if (S.art || !S.rt || !S.wic) return;
-    std::wstring f = S.folder;
-    if (f.empty()) return;
-    if (f.back() != L'\\') f += L'\\';
+    std::wstring pkg = exe_folder(game_exe_setting());
+    if (pkg.empty()) return;
     IWICBitmapDecoder *dec = NULL;
     IWICBitmapFrameDecode *fr = NULL;
     IWICFormatConverter *conv = NULL;
-    if (SUCCEEDED(S.wic->CreateDecoderFromFilename((f + L"Mount\\SplashScreen_release.png").c_str(), NULL, GENERIC_READ,
+    if (SUCCEEDED(S.wic->CreateDecoderFromFilename((pkg + L"SplashScreen_release.png").c_str(), NULL, GENERIC_READ,
                                                     WICDecodeMetadataCacheOnLoad, &dec)) &&
         SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(S.wic->CreateFormatConverter(&conv)) &&
         SUCCEEDED(conv->Initialize(fr, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeMedianCut)))
@@ -271,7 +285,7 @@ void draw() {
         S.f_about->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         S.f_about->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         std::wstring about = S.rows[S.sel].about;
-        if (!wcscmp(S.rows[S.sel].label, L"GAME FOLDER") && !S.folder.empty()) about += L"\n\n" + S.folder;
+        if (!wcscmp(S.rows[S.sel].label, L"GAME EXE") && !S.exe.empty()) about += L"\n\n" + S.exe;
         S.rt->DrawText(about.c_str(), (UINT32)about.size(), S.f_about, r, b);
         b->Release();
     }
@@ -344,7 +358,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONUP: case WM_RBUTTONUP: {
         int i = row_at((short)LOWORD(lp), (short)HIWORD(lp));
-        if (i >= 0) { S.sel = i; act(S.rows[i].value && m == WM_RBUTTONUP ? -1 : (S.rows[i].value && S.rows[i].label != std::wstring(L"GAME FOLDER") ? 1 : 0)); }
+        if (i >= 0) { S.sel = i; act(S.rows[i].value && m == WM_RBUTTONUP ? -1 : (S.rows[i].value && S.rows[i].label != std::wstring(L"GAME EXE") ? 1 : 0)); }
         return 0;
     }
     case WM_KEYDOWN:
@@ -402,7 +416,7 @@ DWORD WINAPI launcher_thread(void *) {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     load_values();
     build_rows();
-    if (!game_folder_ok(S.folder)) { S.sel = 5; S.note = L"Choose your Halo 5: Guardians folder to play."; }
+    if (!game_ok()) note_missing_game();
     HMODULE xm = LoadLibraryExW(L"xinput1_4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     x_get = xm ? (xget_t)(void *)GetProcAddress(xm, "XInputGetState") : NULL;
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &S.d2d);
@@ -456,7 +470,7 @@ void shot(const wchar_t *path) {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     load_values();
     build_rows();
-    if (!game_folder_ok(S.folder)) { S.sel = 5; S.note = L"Choose your Halo 5: Guardians folder to play."; }
+    if (!game_ok()) note_missing_game();
     wchar_t sv[8];
     if (GetEnvironmentVariableW(L"GUARDIANS_LAUNCHER_SEL", sv, 8)) S.sel = clampi(_wtoi(sv), 0, (int)S.rows.size() - 1);
     D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &S.d2d);

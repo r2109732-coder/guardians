@@ -7,7 +7,7 @@
 #include <stdarg.h>
 #include <mutex>
 
-std::wstring g_dir, g_game;
+std::wstring g_dir, g_game, g_exe, g_sys;
 static HANDLE g_log = INVALID_HANDLE_VALUE;
 static LARGE_INTEGER g_t0, g_freq;
 static std::mutex g_log_lock;
@@ -354,12 +354,79 @@ void reread_settings() {
     g_ini.clear();
     read_ini();
 }
-// the game folder: [title-0d174c79] folder=
-static bool read_game_folder() {
+// ---- the game's files: its exe as the player chose it, and the system files near it (host.h)
+static bool file_exists(const std::wstring &p) {
+    DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+static std::wstring with_slash(std::wstring d) {
+    if (!d.empty() && d.back() != L'\\' && d.back() != L'/') d += L'\\';
+    return d;
+}
+// the shallowest folder at or below base that holds the file `name`: breadth first, at most `depth` levels down and
+// at most 4000 folders listed, so a game kept at the top of a drive stays quick
+static std::wstring find_below(const std::wstring &base, const wchar_t *name, int depth) {
+    std::vector<std::wstring> level{with_slash(base)}, next;
+    int listed = 0;
+    for (int d = 0; d <= depth && !level.empty(); d++) {
+        for (const std::wstring &dir : level) {
+            if (file_exists(dir + name)) return dir;
+            if (d == depth || listed >= 4000) continue;
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileExW((dir + L"*").c_str(), FindExInfoBasic, &fd, FindExSearchLimitToDirectories, NULL,
+                                        FIND_FIRST_EX_LARGE_FETCH);
+            if (h == INVALID_HANDLE_VALUE) continue;
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+                if (++listed > 4000) break;
+                next.push_back(dir + fd.cFileName + L"\\");
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        level.swap(next);
+        next.clear();
+    }
+    return std::wstring();
+}
+std::wstring game_exe_setting() {
+    std::wstring e = setting(L"title-0d174c79", L"exe", L"");
+    if (!e.empty()) return file_exists(e) ? e : std::wstring();
+    std::wstring f = with_slash(setting(L"title-0d174c79", L"folder", L""));   // the older setting
+    if (f.empty()) return std::wstring();
+    for (const wchar_t *p : {L"Mount\\game_Release.exe", L"game_Release.exe"})
+        if (file_exists(f + p)) return f + p;
+    return std::wstring();
+}
+std::wstring find_system_files(const std::wstring &pkg_in) {
+    static std::mutex lock;                      // the launcher's thread and the main thread (one after the other)
+    static std::wstring last_pkg, last_sys;
+    std::lock_guard<std::mutex> g(lock);
+    std::wstring pkg = with_slash(pkg_in);
+    if (pkg.empty()) return std::wstring();
+    if (!_wcsicmp(pkg.c_str(), last_pkg.c_str()) && !last_sys.empty() && file_exists(last_sys + L"xg_x.dll")) return last_sys;
+    last_pkg = pkg;
+    size_t up = pkg.size() > 3 ? pkg.find_last_of(L'\\', pkg.size() - 2) : std::wstring::npos;
+    std::wstring parent = up == std::wstring::npos ? pkg : pkg.substr(0, up + 1);    // a drive root: itself
+    const wchar_t *emb = L"EmbeddedXvd\\Windows\\System32\\";
+    if (file_exists(parent + emb + L"xg_x.dll")) last_sys = parent + emb;
+    else if (file_exists(pkg + emb + L"xg_x.dll")) last_sys = pkg + emb;
+    else if (file_exists(pkg + L"xg_x.dll")) last_sys = pkg;
+    else last_sys = find_below(parent, L"xg_x.dll", 3);
+    return last_sys;
+}
+
+// the game: its exe (game_exe_setting), the package folder it is in and the system files next to it
+static bool read_game() {
     reread_settings();
-    g_game = setting(L"title-0d174c79", L"folder", L"");
-    if (g_game.empty()) return false;
-    if (g_game.back() != L'\\') g_game += L'\\';
+    std::wstring exe = game_exe_setting();
+    if (exe.empty()) return false;
+    size_t s = exe.find_last_of(L"\\/");
+    g_game = exe.substr(0, s + 1);
+    g_exe = exe.substr(s + 1);
+    g_sys = find_system_files(g_game);
+    // the engine loads xg_x.dll itself: it gets the path found here, unless one is set already (GUARDIANS_XG)
+    if (!g_sys.empty() && !GetEnvironmentVariableW(L"GUARDIANS_XG", NULL, 0))
+        SetEnvironmentVariableW(L"GUARDIANS_XG", (g_sys + L"xg_x.dll").c_str());
     return true;
 }
 // GUARDIANS_STACKS_AT=<seconds> (diagnostic): once, the call stack of every thread (suspended for the moment)
@@ -542,12 +609,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         hlog("session ended: quit from the launcher");
         return 0;
     }
-    if (!read_game_folder()) {
-        hlog("no game folder: data\\guardians.ini has no [title-0d174c79] folder=");
-        MessageBoxW(NULL, L"No game folder is set (data\\guardians.ini, [title-0d174c79] folder=).", L"Guardians", MB_ICONERROR);
+    if (!read_game()) {
+        std::wstring exe = setting(L"title-0d174c79", L"exe", L"");
+        if (exe.empty()) {
+            hlog("no game: data\\guardians.ini has no [title-0d174c79] exe=");
+            MessageBoxW(NULL, L"Choose the game's exe in the launcher (GAME EXE) first.", L"Guardians", MB_ICONERROR);
+        } else {
+            hlog("the game's exe is not there: %s", narrow(exe).c_str());
+            MessageBoxW(NULL, (L"The game's exe is not there any more:\n" + exe + L"\n\nChoose it again in the launcher (GAME EXE).").c_str(),
+                        L"Guardians", MB_ICONERROR);
+        }
         return 1;
     }
-    hlog("game folder: %s", narrow(g_game).c_str());
+    hlog("game: %s in %s", narrow(g_exe).c_str(), narrow(g_game).c_str());
+    if (g_sys.empty()) hlog("system files: xg_x.dll was not found next to the game's folder or below the folder above it");
+    else hlog("system files: %s", narrow(g_sys).c_str());
     audio_mute_start();                                     // the output streams measured (test runs: silent) before the game opens its audio
     {
         wchar_t v[8];
@@ -558,7 +634,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     input_rec_start();                                      // the pad recording (and the saves as they are now)
     clockfind_start();
-    Image *game = load_image("game_release.exe");
+    Image *game = load_image(narrow(g_exe));               // by its file name, whatever the player named it
     if (!game) { hlog("the game could not be loaded"); return 1; }
     binder_summary();
     cxx_runtimes_know_our_images();

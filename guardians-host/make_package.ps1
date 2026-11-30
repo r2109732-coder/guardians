@@ -2,7 +2,7 @@
 #   Guardians.exe            our host (src\guardians-host.exe) - the launcher, the loader, the console's system
 #   guardians-engine.dll     our graphics engine (..\guardians-engine\src)
 #   data\bin\avcodec-63.dll, avutil-61.dll   our minimal FFmpeg (XMA decoding; ..\third_party\build-ffmpeg.sh) if built
-#   data\guardians.ini       the settings: the first time from the test copy's (game folder, display, HDR, name)
+#   data\guardians.ini       the settings: the first time from the test copy's (the game's exe, display, HDR, name)
 #   LICENSE.txt, data\bin\*-COPYING*.txt   the licenses (ours, FFmpeg's, MinGW's thread runtime's)
 # -Clean: a package for other people (a release): settings start empty, nothing comes over from the test copy.
 # Saves, logs and caches stay in data\ as they are. Files are replaced only when the game is not running from there.
@@ -37,7 +37,7 @@ foreach ($f in $files) {
 $ini = "$Dest\data\guardians.ini"
 if (-not (Test-Path $ini)) {
     $src = "$rt\Guardians-rt\data\guardians.ini"
-    $keep = @{ 'launcher' = @('game', 'display', 'player_name', 'hdr_peak', 'hdr_paper_white', 'hdr_black'); 'title-0d174c79' = @('folder', 'hdr') }
+    $keep = @{ 'launcher' = @('game', 'display', 'player_name', 'hdr_peak', 'hdr_paper_white', 'hdr_black'); 'title-0d174c79' = @('exe', 'folder', 'hdr') }
     $out = New-Object System.Collections.Generic.List[string]
     $sec = ''
     $vals = @{}

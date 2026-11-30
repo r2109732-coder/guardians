@@ -26,7 +26,7 @@ static void read_manifest() {
 }
 static void read_manifest_once() {
     {
-        std::wstring path = g_game + L"Mount\\AppxManifest.xml";
+        std::wstring path = g_game + L"AppxManifest.xml";
         HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         std::string x;
         if (f != INVALID_HANDLE_VALUE) {

@@ -1,4 +1,4 @@
-// guardians-host - our own Guardians.exe: loads Halo 5 (game_Release.exe and its package DLLs) with our own loader and
+// guardians-host - our own Guardians.exe: loads Halo 5 (the game's exe and its package DLLs) with our own loader and
 // binds every import to Microsoft's own DLLs (System32) or to our code.
 #pragma once
 #include <windows.h>
@@ -10,7 +10,18 @@
 void hlog(const char *fmt, ...);                 // data\logs\guardians-host.log: "<seconds> <text>", written at once
 double now_s();
 extern std::wstring g_dir;                       // the exe's folder, with a trailing backslash
-extern std::wstring g_game;                      // the game folder (holds Mount\ and EmbeddedXvd\), with a trailing backslash
+extern std::wstring g_game;                      // the game's package folder (its exe, DLLs, AppxManifest.xml and data: the
+                                                 // console's g:\), with a trailing backslash
+extern std::wstring g_exe;                       // the game's exe file name in it, as the player has it
+extern std::wstring g_sys;                       // the console system folder (EmbeddedXvd\Windows\System32\: xg_x.dll), with
+                                                 // a trailing backslash; empty when it was not found
+// The game's exe: [title-0d174c79] exe=, the file the player chose in the launcher (any name, any folder). An older
+// folder= setting (the folder that holds Mount\game_Release.exe) still counts. Empty when neither names a file there.
+std::wstring game_exe_setting();
+// The console system files for the game in the package folder pkg: the folder with xg_x.dll, usually
+// EmbeddedXvd\Windows\System32\ next to pkg; else xg_x.dll in pkg, else anywhere below pkg's parent folder. Empty when
+// not found.
+std::wstring find_system_files(const std::wstring &pkg);
 std::string narrow(const std::wstring &w);
 std::wstring widen(const std::string &s);
 
@@ -24,7 +35,7 @@ struct Image {
     bool dll = false, initialized = false;
     std::vector<Image *> deps;                   // game images it imports from (initialized first)
 };
-Image *load_image(const std::string &name);      // a game image by module name (Mount\ or EmbeddedXvd\Windows\System32\)
+Image *load_image(const std::string &name);      // a game image by module name (from g_game or g_sys)
 void *image_export(Image *im, const char *name, uint16_t ordinal);
 void init_images(Image *root);                   // DllMain(PROCESS_ATTACH) of its DLLs, dependencies first
 Image *find_image(uint64_t addr);

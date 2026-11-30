@@ -11,7 +11,7 @@ static const Manifest &manifest() {
     static bool read;
     if (read) return m;
     read = true;
-    std::wstring path = g_game + L"Mount\\AppxManifest.xml";
+    std::wstring path = g_game + L"AppxManifest.xml";
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     std::string x;
     if (f != INVALID_HANDLE_VALUE) {
@@ -48,7 +48,7 @@ std::string manifest_class_dll(const wchar_t *cls) {
     std::lock_guard<std::mutex> g(lock);
     if (!read) {
         read = true;
-        std::wstring path = g_game + L"Mount\\AppxManifest.xml";
+        std::wstring path = g_game + L"AppxManifest.xml";
         HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         std::string x;
         if (f != INVALID_HANDLE_VALUE) {

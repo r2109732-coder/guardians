@@ -25,9 +25,11 @@ static HRESULT(WINAPI *g_xg_create2d)(const XgDesc2D *, void **);
 static HRESULT(WINAPI *g_xg_create3d)(const XgDesc3D *, void **);
 static int g_xg_state;                            // 0 not tried, 1 ready, -1 unavailable
 
-// The game folder: GUARDIANS_XG (the DLL's full path), else guardians.ini's [title-0d174c79] folder= (UTF-16) +
-// EmbeddedXvd\Windows\System32\xg_x.dll.
+// The game folder: GUARDIANS_XG (the DLL's full path: the host sets it to the xg_x.dll it found in the game's files),
+// else guardians.ini's [title-0d174c79] folder= (UTF-16) + EmbeddedXvd\Windows\System32\xg_x.dll.
 static bool xg_path(wchar_t *out, size_t cap) {
+    DWORD n = GetEnvironmentVariableW(L"GUARDIANS_XG", out, (DWORD)cap);   // wide: paths with any characters
+    if (n && n < cap) return true;
     char v[MAX_PATH * 2];
     if (env_get("GUARDIANS_XG", v, sizeof v) && v[0]) { MultiByteToWideChar(CP_UTF8, 0, v, -1, out, (int)cap); return true; }
     std::wstring ini = std::wstring(g_dir) + L"data\\guardians.ini";
