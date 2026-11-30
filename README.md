@@ -1,5 +1,7 @@
 # Guardians
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/r2109732)
+
 A Windows host and graphics engine that runs the Xbox One version of Halo 5: Guardians on PC, from your own copy of the game.
 
 - `guardians-host` is the program (`Guardians.exe`). It contains the launcher, a loader for the game's executable and DLLs, and the parts of the console system the game uses: the app model, title memory, storage and saves, users, controllers, audio (the audio processor and XMA decoding) and Xbox Live stubs for offline play.

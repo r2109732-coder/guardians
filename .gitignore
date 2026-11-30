@@ -5,6 +5,7 @@
 !/README.md
 !/.gitattributes
 !/LICENSE
+!/.github/
 
 !/guardians-host/
 /guardians-host/*
