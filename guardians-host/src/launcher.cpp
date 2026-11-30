@@ -710,13 +710,20 @@ DWORD WINAPI launcher_thread(void *param) {
     wc.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
     RegisterClassExW(&wc);                         // (the second time: already there)
     HWND game = in_game ? game_window() : NULL;
+    wchar_t tv[8];
+    // a test run's menu (GUARDIANS_MENU_AT): behind every other window, never focused, closed again after
+    // GUARDIANS_MENU_FOR seconds (default 6) as Resume
+    const bool test = GetEnvironmentVariableW(L"GUARDIANS_BACKGROUND", tv, 8) && tv[0] == L'1';
+    double test_for = GetEnvironmentVariableW(L"GUARDIANS_MENU_FOR", tv, 8) ? _wtof(tv) : 6.0;
     if (game) {
         RECT r;
         GetClientRect(game, &r);
         MapWindowPoints(game, NULL, (POINT *)&r, 2);
-        S.wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, L"GuardiansLauncher", L"Halo 5: Guardians", WS_POPUP | WS_VISIBLE,
-                                r.left, r.top, r.right - r.left, r.bottom - r.top, game, NULL, GetModuleHandleW(NULL), NULL);
+        S.wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | (test ? WS_EX_NOACTIVATE : 0), L"GuardiansLauncher", L"Halo 5: Guardians",
+                                WS_POPUP | (test ? 0 : WS_VISIBLE), r.left, r.top, r.right - r.left, r.bottom - r.top, test ? NULL : game, NULL,
+                                GetModuleHandleW(NULL), NULL);
         SetLayeredWindowAttributes(S.wnd, 0, 228, LWA_ALPHA);
+        if (test) SetWindowPos(S.wnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     } else {
         bool full = _wcsicmp(S.display.c_str(), L"windowed") != 0;
         HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
@@ -736,8 +743,9 @@ DWORD WINAPI launcher_thread(void *param) {
                                 r.bottom - r.top, NULL, NULL, GetModuleHandleW(NULL), NULL);
     }
     make_fonts();
-    SetForegroundWindow(S.wnd);
+    if (!test) SetForegroundWindow(S.wnd);
     S.mouse_moved = GetTickCount();
+    const double opened = now_s();
     hlog("launcher: shown (%s); settings from data\\guardians.ini", in_game ? "over the game" : _wcsicmp(S.display.c_str(), L"windowed") ? "fullscreen" : "windowed");
     DWORD tick = 0;
     while (S.result < 0) {
@@ -749,12 +757,13 @@ DWORD WINAPI launcher_thread(void *param) {
             if (GetTickCount() - S.listen_since > 5000) { S.listening = -1; redraw(); }
             else if (GetTickCount() - tick >= 250) { tick = GetTickCount(); redraw(); }
         }
+        if (test && game && now_s() - opened >= test_for) S.result = 1;
         MsgWaitForMultipleObjects(0, NULL, FALSE, 16, QS_ALLINPUT);
     }
     show_cursor(true);
     if (game) {
         if (S.result == 0) PostMessageW(game, WM_CLOSE, 0, 0);
-        else SetForegroundWindow(game);
+        else if (!test) SetForegroundWindow(game);
     }
     DestroyWindow(S.wnd);
     S.wnd = NULL;

@@ -210,11 +210,13 @@ std::wstring kbm_bind(int a, int s, uint16_t code) {
                 if ((i != a || j != s) && g_keys[i][j] == code) {
                     g_keys[i][j] = 0;
                     save_locked(i);
-                    note = kbm_key_name(code) + L" was on " + g_kbm_actions[i].label + L": that one is now empty.";
+                    std::wstring what = g_kbm_actions[i].label;
+                    what = what.substr(0, what.find(L';'));            // "Thruster Pack; menus: back" -> "Thruster Pack"
+                    note = kbm_key_name(code) + L" moved here from " + what + L", which has no key there now.";
                 }
     g_keys[a][s] = code;
     save_locked(a);
-    hlog("controls: %s %s = %s", narrow(g_kbm_actions[a].id).c_str(), s ? "(alternate)" : "", narrow(code ? kbm_key_name(code) : L"none").c_str());
+    hlog("controls: %s%s = %s", narrow(g_kbm_actions[a].id).c_str(), s ? " (alternate)" : "", narrow(code ? kbm_key_name(code) : L"none").c_str());
     return note;
 }
 void kbm_reset() {
@@ -296,8 +298,25 @@ uint16_t kbm_code_from_key(WPARAM vk, LPARAM lp) {
 }
 bool kbm_reserved(uint16_t c) { return c == VK_F1 || c == VK_F8; }
 
+// GUARDIANS_MENU_AT=<s>,<s>,... (test runs): the menu opens over the game at those seconds (no keyboard, mouse or
+// controller is read in a test run, so this stands in for F1)
+static DWORD WINAPI menu_test_thread(void *) {
+    wchar_t v[256];
+    if (!GetEnvironmentVariableW(L"GUARDIANS_MENU_AT", v, 256)) return 0;
+    for (wchar_t *ctx = NULL, *t = wcstok(v, L",", &ctx); t; t = wcstok(NULL, L",", &ctx)) {
+        double at = _wtof(t);
+        while (now_s() < at) Sleep(50);
+        hlog("menu: test opens it at %.1f s", now_s());
+        menu_open_in_game();
+    }
+    return 0;
+}
 void kbm_start(HWND game) {
-    if (test_run()) return;
+    if (test_run()) {
+        HANDLE t = CreateThread(NULL, 0, menu_test_thread, NULL, 0, NULL);
+        if (t) CloseHandle(t);
+        return;
+    }
     g_game_wnd = game;
     HANDLE t = CreateThread(NULL, 0, kbm_thread, NULL, 0, NULL);
     if (t) CloseHandle(t);

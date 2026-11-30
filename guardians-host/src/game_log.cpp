@@ -1,4 +1,5 @@
-// game_log.cpp - GUARDIANS_GAME_LOG=1 (diagnostic): the game's own release log, in data\logs\guardians-host.log.
+// game_log.cpp - the game's own release log, in data\logs\guardians-host.log ("game log:" lines). Always on (every
+// session's log should answer what went wrong in it); GUARDIANS_GAME_LOG=0 turns it off.
 // The shipped game keeps its log calls (file, line, level, category, format, arguments) behind a release-log shim: a
 // flag (game+0x52cf040, off) and a sink pointer (game+0x61b2728, which the game points at an ETW-only writer as it
 // starts). With this on, the flag is set and the sink is ours: each message is formatted by the game's own formatter
@@ -133,7 +134,7 @@ DWORD WINAPI install(void *) {
 
 void game_log_start(Image *game) {
     wchar_t v[8];
-    if (!GetEnvironmentVariableW(L"GUARDIANS_GAME_LOG", v, 8) || v[0] != L'1' || !game) return;
+    if ((GetEnvironmentVariableW(L"GUARDIANS_GAME_LOG", v, 8) && v[0] == L'0') || !game) return;
     if ((uint64_t)game->base != BASE || game->size != GAME_SIZE) {
         hlog("game log: not for this build of the game (mapped at %p, %zu bytes)", (void *)game->base, game->size);
         return;

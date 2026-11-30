@@ -354,7 +354,7 @@ static void replay_load() {
     GetEnvironmentVariableW(L"GUARDIANS_REPLAY_CLOCK", k, 16);
     g_clock_kind = !_wcsicmp(k, L"wall") ? 1 : !_wcsicmp(k, L"polls") ? 2 : !_wcsicmp(k, L"frames") ? 3 : 0;
     std::vector<std::pair<int, RecRow>> all;
-    int per_slot[4] = {};
+    int per_slot[4] = {}, per_slot_pressed[4] = {};
     char line[512];
     while (fgets(line, sizeof line, f)) {
         double w = 0, a = 0;
@@ -372,6 +372,7 @@ static void replay_load() {
             from_raw(&r.s);
             all.push_back({slot & 3, r});
             per_slot[slot & 3]++;
+            if (b) per_slot_pressed[slot & 3]++;
             p = 0;                                       // (a pad's poll count: not the recording's end on that clock)
         } else if (line[0] == 'p') {
             int ph = 0, num = 0;
@@ -389,8 +390,12 @@ static void replay_load() {
         for (int i = 0; i < 4; i++) if (e[i] > g_rows_end[i]) g_rows_end[i] = e[i];
     }
     fclose(f);
+    // the player's pad: the one whose buttons were pressed most (recordings from several connected pads: a drifting
+    // stick on an idle one makes the most lines); with no presses, the one with the most readings
     int main_slot = 0;
-    for (int i = 1; i < 4; i++) if (per_slot[i] > per_slot[main_slot]) main_slot = i;
+    for (int i = 1; i < 4; i++)
+        if (per_slot_pressed[i] > per_slot_pressed[main_slot] || (per_slot_pressed[i] == per_slot_pressed[main_slot] && per_slot[i] > per_slot[main_slot]))
+            main_slot = i;
     for (auto &r : all) if (r.first == main_slot) g_rows.push_back(r.second);
     for (auto &r : g_rows) for (int i = 0; i < 4; i++) if (r.key[i] > g_rows_end[i]) g_rows_end[i] = r.key[i];
     static const char *kinds[] = {"active", "wall", "polls", "frames"};
@@ -580,8 +585,8 @@ static PadState read_pad(Pad *p) {
         else {
             read_any_xinput(&s);
             add_kbm(&s);
-            hold_for_menu(&s);
         }
+        hold_for_menu(&s);
         rec_reading(p->slot, c, s);
     }
     static uint32_t last[4];

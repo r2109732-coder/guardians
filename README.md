@@ -22,7 +22,7 @@ You need [MSYS2](https://www.msys2.org/) with the UCRT64 toolchain and zlib (`pa
 
 You need Windows 10 or 11 (64-bit), a graphics card with Direct3D 12, and the Microsoft Visual C++ Redistributables (x64) for Visual Studio 2012 and 2015-2022, which the game's own code uses.
 
-Start `Guardians.exe` and choose the game's exe in the launcher (GAME EXE): the main program of your copy, in the folder with the game's DLLs and data. Its name and the folder names don't matter. The console's system files (`xg_x.dll`, usually in `EmbeddedXvd\Windows\System32\`) are found next to the game's folder or below the folder above it. Settings are kept in `data\guardians.ini`, and logs in `data\logs\`.
+Start `Guardians.exe` and choose the game's exe in the launcher (GAME EXE): the main program of your copy, in the folder with the game's DLLs and data. Its name and the folder names don't matter. The console's system files (`xg_x.dll`, usually in `EmbeddedXvd\Windows\System32\`) are found next to the game's folder or below the folder above it. Settings are kept in `data\guardians.ini`, and logs in `data\logs\`: each start writes new ones (with the game's own log lines in `guardians-host.log`) and keeps the last 10 sessions' logs in `data\logs\previous\`, so the log of a session where something went wrong is still there after the next start.
 
 ### Controls
 

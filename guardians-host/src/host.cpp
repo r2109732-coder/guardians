@@ -577,6 +577,79 @@ static void cxx_runtimes_know_our_images() {
     hlog("C++ runtimes that now know the game's images (RtlPcToFileHeader):%s", done.empty() ? " none" : done.c_str());
 }
 
+// data\guardians-engine-env.txt (KEY=VALUE lines, # comments): switches for a session started from Steam or a shortcut,
+// where no environment can be set. The engine reads that file itself; the host's own switches (GUARDIANS_GAME_LOG, ...)
+// come from it too: each one not already in the environment is put there, for the host and the engine.
+static void load_env_file() {
+    FILE *f = _wfopen((g_dir + L"data\\guardians-engine-env.txt").c_str(), L"rt");
+    if (!f) return;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || !*p) continue;
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *v = eq + 1, *e = v + strlen(v);
+        while (e > v && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ')) *--e = 0;
+        char *k = eq;
+        while (k > p && k[-1] == ' ') *--k = 0;
+        std::wstring key = widen(p), val = widen(v);
+        if (key.empty() || GetEnvironmentVariableW(key.c_str(), NULL, 0)) continue;
+        SetEnvironmentVariableW(key.c_str(), val.c_str());
+        hlog("settings: %s=%s (data\\guardians-engine-env.txt)", p, v);
+    }
+    fclose(f);
+}
+
+// The last session's logs are kept: data\logs\guardians-host.log and guardians-engine.log move into data\logs\previous
+// as <the session's start, local time>-guardians-host.log / -engine.log, and the newest 10 sessions stay there - so a
+// problem seen in one session can still be read after the game was started again.
+static void keep_previous_logs() {
+    const std::wstring logs = g_dir + L"data\\logs\\", prev = logs + L"previous\\";
+    const std::wstring host = logs + L"guardians-host.log";
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(host.c_str(), GetFileExInfoStandard, &a)) return;
+    // the session's start, from its first line ("... session began YYYY-MM-DD HH:MM:SS UTC"), else the log's last write
+    SYSTEMTIME utc = {}, local = {};
+    bool known = false;
+    if (FILE *f = _wfopen(host.c_str(), L"rb")) {
+        char first[256] = {};
+        fread(first, 1, sizeof first - 1, f);
+        fclose(f);
+        const char *b = strstr(first, "session began ");
+        unsigned y, mo, d, h, mi, s;
+        if (b && sscanf(b + 14, "%u-%u-%u %u:%u:%u", &y, &mo, &d, &h, &mi, &s) == 6) {
+            utc.wYear = (WORD)y; utc.wMonth = (WORD)mo; utc.wDay = (WORD)d; utc.wHour = (WORD)h; utc.wMinute = (WORD)mi; utc.wSecond = (WORD)s;
+            known = SystemTimeToTzSpecificLocalTime(NULL, &utc, &local) != 0;
+        }
+    }
+    if (!known) {
+        FILETIME lf;
+        FileTimeToLocalFileTime(&a.ftLastWriteTime, &lf);
+        FileTimeToSystemTime(&lf, &local);
+    }
+    wchar_t stamp[32];
+    swprintf(stamp, 32, L"%04u%02u%02u-%02u%02u%02u", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond);
+    CreateDirectoryW(prev.c_str(), NULL);
+    MoveFileExW(host.c_str(), (prev + stamp + L"-guardians-host.log").c_str(), MOVEFILE_REPLACE_EXISTING);
+    MoveFileExW((logs + L"guardians-engine.log").c_str(), (prev + stamp + L"-guardians-engine.log").c_str(), MOVEFILE_REPLACE_EXISTING);
+    // the newest 10 sessions stay (the names start with the time, so they sort by it)
+    std::vector<std::wstring> stamps;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((prev + L"*-guardians-host.log").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do stamps.push_back(std::wstring(fd.cFileName).substr(0, 15)); while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    std::sort(stamps.begin(), stamps.end());
+    for (size_t i = 0; i + 10 < stamps.size(); i++) {
+        DeleteFileW((prev + stamps[i] + L"-guardians-host.log").c_str());
+        DeleteFileW((prev + stamps[i] + L"-guardians-engine.log").c_str());
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // Per-monitor DPI aware: the window, the swap chain and the launcher in the display's real pixels. Without it a
     // scaled display (a 4K screen at 225%) gave a 1707x960 fullscreen window: the 4K picture shrunk, then stretched.
@@ -593,11 +666,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     g_dir.resize(g_dir.rfind(L'\\') + 1);
     CreateDirectoryW((g_dir + L"data").c_str(), NULL);
     CreateDirectoryW((g_dir + L"data\\logs").c_str(), NULL);
+    keep_previous_logs();
     g_log = CreateFileW((g_dir + L"data\\logs\\guardians-host.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
     SYSTEMTIME st;
     GetSystemTime(&st);
     hlog("Guardians host: session began %04u-%02u-%02u %02u:%02u:%02u UTC", st.wYear, st.wMonth, st.wDay,
          st.wHour, st.wMinute, st.wSecond);
+    load_env_file();
     SetUnhandledExceptionFilter(crash_filter);
     AddVectoredExceptionHandler(1, first_chance);
     SetEnvironmentVariableW(L"GUARDIANS_HOST", L"own");
