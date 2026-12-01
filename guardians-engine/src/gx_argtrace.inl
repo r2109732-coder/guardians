@@ -60,6 +60,22 @@ static void at_drop(GxResource *r, uint64_t vs) {
 // a dispatch (run or skipped) with argument buffers among its UAVs
 static void at_dispatch(RState *rs, const char *what) {
     if (!at_on()) return;
+    {   // every dispatch of the argument-filling compute shader (first 400): its UAVs, whatever they are
+        static int64_t n_fill;
+        if (rs->st[ST_CS].shader && rs->st[ST_CS].shader->hash == 0xb7acbd0cde66b897ull && n_fill++ < 400) {
+            std::string u;
+            for (UINT i = 0; i < N_UAV; i++) {
+                GxView *v = rs->uav[i];
+                if (!v || !v->res) continue;
+                char b[96];
+                snprintf(b, sizeof b, " u%u=%p(%u B misc %#x)", i, (void *)v->res, v->res->dim == 1 ? v->res->bd.ByteWidth : 0u,
+                         v->res->dim == 1 ? v->res->bd.MiscFlags : 0u);
+                u += b;
+            }
+            hlog("own: args: frame %llu: fill CS %s at game+%#llx%s:%s", (unsigned long long)G.frames, what, (unsigned long long)draw_site_now(),
+                 g_list_depth_now() ? " (list)" : "", u.c_str());
+        }
+    }
     for (UINT i = 0; i < N_UAV; i++) {
         GxView *v = rs->uav[i];
         if (!v || !at_is_args(v->res)) continue;
@@ -79,8 +95,9 @@ static void at_frame_end() {
     for (GxResource *r : g_at_frame) {
         ArgsTrace *t = at_get(r);
         if (!at_line()) break;
-        hlog("own: args: frame %llu: buffer %p lost %llu draws (made at frame %llu, first drop at frame %llu, %llu in all; GPU writes it: %s; first VS %016llx)",
-             (unsigned long long)G.frames, (void *)r, (unsigned long long)t->frame_drops, (unsigned long long)t->made_frame,
+        hlog("own: args: frame %llu: buffer %p %s %llu draws (made at frame %llu, first drop at frame %llu, %llu in all; GPU writes it: %s; first VS %016llx)",
+             (unsigned long long)G.frames, (void *)r, r->own_shared ? "(shared) has instance count 0 in memory at record for" : "lost",
+             (unsigned long long)t->frame_drops, (unsigned long long)t->made_frame,
              (unsigned long long)t->first_drop, (unsigned long long)t->drops, r->g && r->g->gpu_written ? "yes" : "no", (unsigned long long)t->vs_first);
     }
     g_at_frame.clear();

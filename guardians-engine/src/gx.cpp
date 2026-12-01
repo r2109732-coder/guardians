@@ -124,6 +124,7 @@ struct GxResource : GxObj {
     uint64_t made_ra;                   // (diagnostic) where the game made it
     uint8_t watch;                      // (diagnostic, GUARDIANS_WATCH_BUFFERS) 1 watched, 2 drawn
     double made_t;                      // (diagnostic) when it was made (watched ones)
+    bool own_shared;                    // draw-argument buffer: cpu is VirtualAlloc'd memory the GPU uses too (args_shared_on)
 };
 struct GxView : GxObj {
     GxResource *res;
@@ -309,7 +310,14 @@ static void view_gpu_free(struct GxView *v);
 static void obj_free(GxObj *o) {
     if (o->cls < 32) __atomic_sub_fetch(&g_live[o->cls], 1, __ATOMIC_RELAXED);
     switch (o->cls) {
-    case C_RESOURCE: { GxResource *r = (GxResource *)o; at_freed(r); addr_index_remove(r); pm_drop(r); res_gpu_free(r); if (r->cpu) _aligned_free(r->cpu); delete r; break; }
+    case C_RESOURCE: {
+        GxResource *r = (GxResource *)o;
+        at_freed(r); addr_index_remove(r); pm_drop(r);
+        res_gpu_free(r);                          // (a shared argument buffer's memory goes with its D3D12 side, once the GPU is past it)
+        if (r->cpu) { if (r->own_shared) VirtualFree(r->cpu, 0, MEM_RELEASE); else _aligned_free(r->cpu); }
+        delete r;
+        break;
+    }
     case C_VIEW: { GxView *v = (GxView *)o; view_gpu_free(v); if (v->res) obj_release(v->res); delete v; break; }
     case C_SHADER: { GxShader *s = (GxShader *)o; free(s->code); free(s->orig); delete s; break; }
     case C_LAYOUT: delete (GxLayout *)o; break;
@@ -539,11 +547,35 @@ static void watch_made(GxResource *r, const char *how, uint64_t ra) {
         hlog("own: watch: buffer %p made (%s): %u B at %llx, bind 0x%x, usage %u, first bytes %016llx, from game+0x%llx", (void *)r, how, r->bd.ByteWidth,
              (unsigned long long)r->addr, r->bd.BindFlags, (unsigned)r->bd.Usage, (unsigned long long)h, (unsigned long long)(ra >= 0x140000000ull && ra < 0x146639000ull ? ra - 0x140000000ull : ra));
 }
+// Draw-argument buffers (2026-11-30). The game keeps its indirect draws' arguments in a few 64 KiB buffers (made at
+// game+0x5a8eec, a linear allocator over a global buffer at game+0x51b8740): the CPU copies each object's arguments in
+// through the buffer's +0x30 address (instance count 0 or 1, game+0x5a8e19), and a compute pass (CS b7acbd0cde66b897,
+// game+0x8d8041) sets the instance counts - only when an object's record changes, not every frame. On the console both
+// write the same memory. Here they were two copies: draws before the first pass read the CPU's 0 and were dropped, a
+// buffer the pass never reached lost its draws for good (one lost ~100 a frame for 45 s), and once the GPU had written a
+// buffer, the CPU's later copies went up as whole 4 KiB pages over the instance counts the GPU had set. Now such a
+// buffer's memory is VirtualAlloc'd and the D3D12 buffer is placed over it (OpenExistingHeapFromAddress, like the
+// title's own buffers): one copy, and indirect draws read their arguments on the GPU when they run, as the console
+// does. GUARDIANS_ARGS_SHARED=0: the old way.
+static bool args_shared_on() {
+    static int on = -1;
+    if (on < 0) { char v[8] = {}; on = env_get("GUARDIANS_ARGS_SHARED", v, sizeof v) && v[0] == '0' ? 0 : 1; }
+    return on > 0;
+}
 static HRESULT STDMETHODCALLTYPE dev_create_buffer(GxDevice *d, const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *init, void **out) {
     if (!desc) return E_INVALIDARG;
     GxResource *r = new_resource(d, 1);
     r->bd = *desc;
     r->made_ra = (uint64_t)__builtin_return_address(0);
+    if ((desc->MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS) && (desc->BindFlags & D3D11_BIND_UNORDERED_ACCESS) && !desc->CPUAccessFlags &&
+        desc->ByteWidth && args_shared_on()) {
+        size_t bytes = ((size_t)desc->ByteWidth + 0xffff) & ~(size_t)0xffff;   // whole 64 KiB: the heap is the allocation
+        if (void *p = VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) {   // (zeroed)
+            r->cpu = (uint8_t *)p;
+            r->cpu_size = desc->ByteWidth;
+            r->own_shared = true;
+        }
+    }
     watch_made(r, "own memory", r->made_ra);
     res_initial(r, init);
     res_publish(r);
@@ -1593,7 +1625,7 @@ static void STDMETHODCALLTYPE ctx_draw_indexed_instanced(GxContext *c, uint64_t 
     g_draw_ra_now = (uint64_t)__builtin_return_address(0);
     rd_draw(c, DK_INDEXED_INSTANCED, (UINT)(rdx >> 32), (UINT)r9, (UINT)rdx, (INT)(uint32_t)(r8 >> 32), (UINT)r8);
 }
-static void STDMETHODCALLTYPE ctx_dispatch(GxContext *c, UINT x, UINT y, UINT z) { rd_dispatch(c, x, y, z); }
+static void STDMETHODCALLTYPE ctx_dispatch(GxContext *c, UINT x, UINT y, UINT z) { g_draw_ra_now = (uint64_t)__builtin_return_address(0); rd_dispatch(c, x, y, z); }
 // DispatchIndirect(buffer, byte offset): not packed
 static void STDMETHODCALLTYPE ctx_dispatch_indirect(GxContext *c, GxResource *args, UINT off) {
     if (args && is_ours(args) && args->cls == C_RESOURCE) rd_dispatch(c, 0, 0, 0, args, off);

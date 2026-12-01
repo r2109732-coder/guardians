@@ -79,6 +79,7 @@ struct GpuRes {
     // them (twin_in / twin_out): the shared memory is system memory, and the GPU's atomics on it each crossed PCIe.
     ID3D12Resource *twin = nullptr;
     D3D12_RESOURCE_STATES twin_state = D3D12_RESOURCE_STATE_COMMON;
+    ID3D12Heap *own_heap = nullptr;            // a shared draw-argument buffer: the heap over its memory (own_shared_buffer)
     uint64_t pool_key = 0;                     // its D3D12 resource's description (0: not from / for the pool)
     // Constants the GPU wrote, bound at 4-byte offsets (shift_cbv): 64 copies of the buffer, each 4 bytes further on,
     // so every offset has one where it falls on a 256-byte boundary; made again after the GPU writes it (wepoch)
@@ -776,6 +777,43 @@ static ID3D12Resource *title_buffer(GxResource *r, D3D12_RESOURCE_DESC d) {
              r->bd.ByteWidth, r->bd.BindFlags, (unsigned long)hr);
     return SUCCEEDED(hr) ? res : NULL;
 }
+// A draw-argument buffer's own memory (GxResource::own_shared, gx.cpp dev_create_buffer) as a D3D12 buffer: a heap
+// over the VirtualAlloc'd block and the buffer placed at its start. The CPU and the GPU then use the same bytes.
+static ID3D12Resource *own_shared_buffer(GxResource *r, D3D12_RESOURCE_DESC d, ID3D12Heap **heap) {
+    ID3D12Device3 *d3 = NULL;
+    ID3D12Heap *h = NULL;
+    HRESULT hr = G.d3d->QueryInterface(__uuidof(ID3D12Device3), (void **)&d3);
+    if (SUCCEEDED(hr)) { hr = d3->OpenExistingHeapFromAddress(r->cpu, __uuidof(ID3D12Heap), (void **)&h); d3->Release(); }
+    ID3D12Resource *res = NULL;
+    if (SUCCEEDED(hr) && h) {
+        if (d.Width > h->GetDesc().SizeInBytes) hr = E_INVALIDARG;
+        else {
+            d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+            hr = G.d3d->CreatePlacedResource(h, 0, &d, D3D12_RESOURCE_STATE_COMMON, NULL, __uuidof(ID3D12Resource), (void **)&res);
+        }
+    }
+    static volatile int32_t lg;
+    if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 8 || FAILED(hr))
+        hlog("own: draw-argument buffer %p (%u B) in memory the CPU and GPU share: hr=0x%08lx", (void *)r, r->bd.ByteWidth, (unsigned long)hr);
+    if (FAILED(hr) || !res) { if (h) h->Release(); return NULL; }
+    *heap = h;
+    return res;
+}
+// Its D3D12 side and memory, released together once the GPU is past them (the heap before the memory under it).
+struct OwnSharedBox : IUnknown {
+    ID3D12Resource *res; ID3D12Heap *heap; void *mem;
+    OwnSharedBox(ID3D12Resource *r, ID3D12Heap *h, void *m) : res(r), heap(h), mem(m) {}
+    virtual ~OwnSharedBox() {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **o) override { *o = NULL; return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        if (res) res->Release();
+        if (heap) heap->Release();
+        if (mem) VirtualFree(mem, 0, MEM_RELEASE);
+        delete this;
+        return 0;
+    }
+};
 // D3D12 resources the game's freed placement resources had, kept for new ones with the same description: the game
 // makes and frees ~13 a frame (the same render targets and buffers over the same memory), and making and releasing
 // D3D12 resources was ~7% of the render thread. Taken only once the GPU is past their last use. GUARDIANS_POOL=0: off.
@@ -995,6 +1033,12 @@ static GpuRes *res_gpu(GxResource *r) {
     D3D12_RESOURCE_STATES init = D3D12_RESOURCE_STATE_COMMON;
     if (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) init = D3D12_RESOURCE_STATE_DEPTH_WRITE;
     if (r->dim == 1 && r->addr && (bind & D3D11_BIND_UNORDERED_ACCESS) && (g->r = title_buffer(r, d))) {
+        g->shared = true;
+        g->state = init;
+        g->dirty = false;
+        return g;
+    }
+    if (r->dim == 1 && r->own_shared && r->cpu && (g->r = own_shared_buffer(r, d, &g->own_heap))) {
         g->shared = true;
         g->state = init;
         g->dirty = false;
@@ -1245,6 +1289,11 @@ static void res_gpu_free(GxResource *r) {
     if (r->g->alias_addr) {
         auto it = g_alias.find(r->g->alias_addr);
         if (it != g_alias.end() && it->second == r->g) g_alias.erase(it);
+    }
+    if (r->g->own_heap) {                         // a shared draw-argument buffer: resource, heap and memory in that order
+        gfx_bury(new OwnSharedBox(r->g->r, r->g->own_heap, r->cpu));
+        r->g->r = NULL; r->g->own_heap = NULL;
+        r->cpu = NULL;                             // (the box frees it)
     }
     if (r->g->r) {
         if (r->g->pool_key && !r->g->shared) pool_put(r->g->r, r->g->state, r->g->pool_key);   // for the next one like it
@@ -2087,7 +2136,7 @@ static bool buffer_address(DList *l, GxResource *r, uint64_t offset, uint64_t wa
     if (resident < 0) { char v[8]; resident = env_get("GUARDIANS_VB_RESIDENT", v, sizeof v) && v[0] == '1' ? 1 : 0; }
     bool keep = resident && r->addr && n >= 2048 && (!g || !g->gpu_written) &&
                 (state == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER || state == D3D12_RESOURCE_STATE_INDEX_BUFFER);
-    if (!keep && (!g || !g->gpu_written) && r->bd.ByteWidth <= SNAPSHOT_MAX) {
+    if (!keep && (!g || !g->gpu_written) && !r->own_shared && r->bd.ByteWidth <= SNAPSHOT_MAX) {   // (shared args: read live)
         uint64_t key = fnv(fnv(fnv(1469598103934665603ull, &r, 8), &offset, 8), &n, 8);
         key = fnv(key, &r->version, 4);
         uint64_t hit;
@@ -2550,7 +2599,7 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
                 {   // a small shared buffer: its video-memory twin
                     GpuRes *vg = v->res->g;
                     const GpuView *gv0 = (const GpuView *)v->gpu;
-                    if (vg->shared && vg->buffer && vg->bytes <= TWIN_MAX && twin_on() && !(uav_off && uav_off[i]) && gv0 &&
+                    if (vg->shared && !v->res->own_shared && vg->buffer && vg->bytes <= TWIN_MAX && twin_on() && !(uav_off && uav_off[i]) && gv0 &&
                         gv0->ud.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && !(st.shader && (st.shader->counter_uavs >> i & 1)) && twin_in(l, vg)) {
                         l->MkUav(vg->twin, NULL, &gv0->ud, dst);
                         vg->gpu_written = true;
@@ -3007,7 +3056,13 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     // CPU-written vertex buffer was copied from its bound offset to its end for every draw: 28 MB a frame.
     // An indirect draw whose arguments the CPU wrote: read here and drawn directly (the vertex ranges are known then,
     // and no ExecuteIndirect). Arguments the GPU wrote stay on the GPU.
-    if (k == DK_INDIRECT && g_ind_args && g_ind_args->dim == 1 && !(g_ind_args->g && g_ind_args->g->gpu_written) &&
+    if (k == DK_INDIRECT && g_ind_args && g_ind_args->own_shared && at_on() && (uint64_t)g_ind_off + 20 <= g_ind_args->bd.ByteWidth) {
+        // (diagnostic) a shared argument buffer: the GPU reads it when the draw runs; the trace counts draws whose bytes
+        // say "nothing" now (live memory: what the CPU wrote and the GPU's finished passes), to spot ones never filled
+        const uint32_t *w = (const uint32_t *)(res_cpu(g_ind_args) + g_ind_off);
+        if (!w[0] || !w[1]) at_drop(g_ind_args, rs->st[ST_VS].shader ? rs->st[ST_VS].shader->hash : 0);
+    }
+    if (k == DK_INDIRECT && g_ind_args && g_ind_args->dim == 1 && !g_ind_args->own_shared && !(g_ind_args->g && g_ind_args->g->gpu_written) &&
         (uint64_t)g_ind_off + (g_ind_indexed ? 20 : 16) <= g_ind_args->bd.ByteWidth) {
         uint32_t w[5] = {};
         if (safe_copy((uint8_t *)w, res_cpu(g_ind_args) + g_ind_off, g_ind_indexed ? 20 : 16)) {
@@ -3024,11 +3079,17 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
                     where(g_ind_args->made_ra, made, sizeof made);
                     where(g_list_depth_now() ? g_replay_ra : g_ind_call_ra, drawn, sizeof drawn);
                     const D3D11_BUFFER_DESC &bd = g_ind_args->bd;
+                    // (diagnostic) the bytes read, how much of the buffer holds anything, and where the game's +0x30 points
+                    uint32_t nz = 0, nd = bd.ByteWidth / 4;
+                    const uint32_t *all = (const uint32_t *)res_cpu(g_ind_args);
+                    for (uint32_t q = 0; q < nd; q++) nz += all[q] != 0;
                     hlog("own: indirect draw %lld with CPU-read arguments 0 (buffer %p addr %llx, %u B usage %u bind %#x cpu %#x misc %#x stride %u, made at "
-                         "%s; offset %u, has GPU side %d; drawn %s at %s; VS %016llx): dropped", (long long)n, (void *)g_ind_args,
+                         "%s; offset %u, has GPU side %d; drawn %s at %s; VS %016llx): dropped; read %u %u %u %d %u; buffer dwords set %u of %u; "
+                         "+0x30 %llx, ours %p", (long long)n, (void *)g_ind_args,
                          (unsigned long long)g_ind_args->addr, bd.ByteWidth, bd.Usage, bd.BindFlags, bd.CPUAccessFlags, bd.MiscFlags, bd.StructureByteStride, made,
                          g_ind_off, g_ind_args->g ? 1 : 0, g_list_depth_now() ? "from a command list" : "directly", drawn,
-                         rs->st[ST_VS].shader ? (unsigned long long)rs->st[ST_VS].shader->hash : 0ull);
+                         rs->st[ST_VS].shader ? (unsigned long long)rs->st[ST_VS].shader->hash : 0ull, w[0], w[1], w[2], (int)w[3], w[4], nz, nd,
+                         (unsigned long long)g_ind_args->x30, (void *)all);
                 }
                 return;
             }
