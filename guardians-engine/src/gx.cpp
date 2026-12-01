@@ -168,8 +168,11 @@ struct GxQuery : GxObj {
     bool oq_active, oq_issued, oq_split;
     uint32_t oq_list;
     uint64_t oq_fence;
+    uint64_t made_from;                 // the game's CreateQuery / CreatePredicate call (GUARDIANS_QUERY_SITES)
+    uint64_t home;                      // where the game keeps the pointer (its out argument)
 };
 static void oq_forget(GxQuery *q);                // gx_query.inl
+static void qs_note(int what, GxQuery *q, uint64_t caller);   // gx_query.inl (GUARDIANS_QUERY_SITES)
 struct GxCmdList : GxObj {
     uint32_t flags;
     void *stream;                       // the recorded calls (gx_defer.inl)
@@ -1104,18 +1107,25 @@ static HRESULT STDMETHODCALLTYPE dev_create_sampler_x(GxDevice *d, const uint32_
     return make_state(d, 67, descx + 4, sizeof(D3D11_SAMPLER_DESC), descx, out);
 }
 static HRESULT STDMETHODCALLTYPE dev_create_depth_x(GxDevice *d, const void *descx, void **out) { return make_state(d, 70, descx, sizeof(D3D11_DEPTH_STENCIL_DESC), NULL, out); }
-static HRESULT make_query(GxDevice *d, const D3D11_QUERY_DESC *desc, bool pred, void **out) {
+static HRESULT make_query(GxDevice *d, const D3D11_QUERY_DESC *desc, bool pred, void **out, uint64_t from) {
     GxQuery *q = new GxQuery();
     obj_init(q, d, VT_QUERY, C_QUERY);
     if (desc && readable(desc, sizeof *desc)) q->desc = *desc;
     q->predicate = pred;
     q->oq_slot = -1;
+    q->made_from = from;
+    q->home = (uint64_t)out;
     made(q);
+    qs_note(0, q, from);
     if (out) *out = q; else obj_release(q);
     return S_OK;
 }
-static HRESULT STDMETHODCALLTYPE dev_create_query(GxDevice *d, const D3D11_QUERY_DESC *desc, void **out) { return make_query(d, desc, false, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_predicate(GxDevice *d, const D3D11_QUERY_DESC *desc, void **out) { return make_query(d, desc, true, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_query(GxDevice *d, const D3D11_QUERY_DESC *desc, void **out) {
+    return make_query(d, desc, false, out, (uint64_t)__builtin_return_address(0));
+}
+static HRESULT STDMETHODCALLTYPE dev_create_predicate(GxDevice *d, const D3D11_QUERY_DESC *desc, void **out) {
+    return make_query(d, desc, true, out, (uint64_t)__builtin_return_address(0));
+}
 static GxContext *new_context(GxDevice *d, bool deferred, uint32_t flags);
 static HRESULT STDMETHODCALLTYPE dev_create_deferred(GxDevice *d, UINT flags, void **out) {
     if (!out) return E_INVALIDARG;
@@ -1364,11 +1374,18 @@ static void STDMETHODCALLTYPE ctx_update_subresource(GxContext *, GxResource *r,
 static void STDMETHODCALLTYPE ctx_update_subresource1(GxContext *c, GxResource *r, UINT sub, const D3D11_BOX *box, const void *src, UINT rp, UINT dp, UINT) {
     ctx_update_subresource(c, r, sub, box, src, rp, dp);
 }
-static void STDMETHODCALLTYPE ctx_begin_query(GxContext *c, GxQuery *q) { if (oq_on()) rd_query_begin(c, q); }
-static void STDMETHODCALLTYPE ctx_end_query(GxContext *c, GxQuery *q) { if (oq_on()) rd_query_end(c, q); }
+static void STDMETHODCALLTYPE ctx_begin_query(GxContext *c, GxQuery *q) {
+    qs_note(1, q, (uint64_t)__builtin_return_address(0));
+    if (oq_on()) rd_query_begin(c, q);
+}
+static void STDMETHODCALLTYPE ctx_end_query(GxContext *c, GxQuery *q) {
+    qs_note(2, q, (uint64_t)__builtin_return_address(0));
+    if (oq_on()) rd_query_end(c, q);
+}
 // SetPredication(predicate, value): the game's following draws are skipped on the GPU when the predicate's result
 // equals value (gx_query.inl); NULL: none
 static void STDMETHODCALLTYPE ctx_set_predication(GxContext *c, GxQuery *p, BOOL value) {
+    if (p) qs_note(value ? 5 : 4, p, (uint64_t)__builtin_return_address(0));
     RState *rs = ctx_rs(c);
     qt("P %d value %d ctx %p", p ? p->oq_slot : -1, (int)value, (void *)c);
     rs->pred = p && oq_on() && (p->desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE || p->desc.Query == D3D11_QUERY_OCCLUSION) ? p : NULL;
@@ -1376,13 +1393,14 @@ static void STDMETHODCALLTYPE ctx_set_predication(GxContext *c, GxQuery *p, BOOL
 }
 static HRESULT STDMETHODCALLTYPE ctx_get_data(GxContext *, GxQuery *q, void *data, UINT size, UINT flags) {
     if (!q) return E_INVALIDARG;
+    qs_note(3, q, (uint64_t)__builtin_return_address(0));
     if (!data || !size) return S_OK;
     memset(data, 0, size);
     if ((q->desc.Query == D3D11_QUERY_OCCLUSION || q->desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE) && oq_on())
         return rd_query_get(q, data, size, flags);    // the GPU's answer (gx_query.inl)
     switch (q->desc.Query) {
     case D3D11_QUERY_EVENT: case D3D11_QUERY_OCCLUSION_PREDICATE: if (size >= 4) *(BOOL *)data = TRUE; break;
-    case D3D11_QUERY_OCCLUSION: if (size >= 8) *(UINT64 *)data = 1; break;          // visible (GUARDIANS_QUERIES=0)
+    case D3D11_QUERY_OCCLUSION: if (size >= 8) *(UINT64 *)data = 1; break;          // visible (GUARDIANS_QUERIES=0; mode 3 answers in rd_query_get)
     case D3D11_QUERY_TIMESTAMP: if (size >= 8) { LARGE_INTEGER t; QueryPerformanceCounter(&t); *(UINT64 *)data = (UINT64)t.QuadPart; } break;
     case D3D11_QUERY_TIMESTAMP_DISJOINT: if (size >= 16) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); *(UINT64 *)data = (UINT64)f.QuadPart; } break;
     default: break;
@@ -2585,6 +2603,7 @@ static DWORD WINAPI status_thread(LPVOID) {
     for (int i = 1;; i++) {
         Sleep(10000);
         pc_flush();                               // new pipelines to the cache file
+        qs_dump();
         oq_status();
         prof_log(G.frames - prof_frames);
         if (prof_on()) {

@@ -14,8 +14,12 @@
 // D3D12's counts are 0 where the console's are not: with predicates answered, terrain the game culls by them went
 // missing (the snow floor at the bottom of the cliff, a patch under a rock arch) and with GPU predication half the
 // helmet visor. The lights are faded by counts, so they stay hidden (checked twice at the same spots).
-// GUARDIANS_QUERIES=6 (the default): counts real; 0: the old answers; 1 (test): predicates real too; 5: + predication;
-// 4: predication only; 2: overlapping ones uncounted. Included by gx_render.inl after gfx_submit.
+// 2026-11-30, compared with Halo 5: Forge's PC build and GUARDIANS_QUERY_SITES: the counts that hid terrain
+// are the ~16000 per-instance box queries (qs_class 6); the lights and lens flares use the occlusion cache's counts
+// (class 2); the pass-wide count is never read. GUARDIANS_QUERIES=3 (the default since): only class 2 is counted on
+// the GPU (the orbs fade behind rocks, nothing overlaps); every other query is not issued and answers "visible".
+// 0: the old answers (orbs); 6: all counts real; 1 (test): predicates real too; 5: + predication; 4: predication only;
+// 2: overlapping ones uncounted; 7: counts 0. Included by gx_render.inl after gfx_submit.
 static const UINT OQ_CAP = 1u << 16;
 static struct OcclusionQueries {
     int on = -1;
@@ -71,10 +75,32 @@ static void qt(const char *fmt, ...) {
     va_end(ap);
     fputc('\n', g_qt_file);
 }
+// Which query is which, by where the game keeps it (its out argument at CreateQuery / CreatePredicate). This build makes
+// its fixed tables at start (game+0x2247ed0), the same scheme as Halo 5: Forge's PC build:
+//   1 the pass-wide count around the light / flare / instance tests (game+0x948494): begun and ended, never read back
+//   2 / 3 the occlusion cache's 2048 count / predicate pairs (game+0x642870): lights, lens flares; counts read at
+//     game+0x717150 and fade the lights of distant ships (the orbs), predicates never begun
+//   4 the 1024 per-object predicates (game+0x5a363c): Begin / End around a level instance's own depth draw,
+//     SetPredication(FALSE) around its later passes in the same frame
+//   6 (heap) the per-instance counts (made at game+0x84f914 when a BSP loads, ~16000): a 36-vertex box per level
+//     instance (game+0x63cd30), read next frame at game+0x85e4bb - a count of 0 hides that instance (rocks, cliffs,
+//     floors) until it is tested again. Forge does the same on D3D12.
+static const uint64_t QS_PASS = 0x144d86710, QS_CACHE = 0x144d6a708, QS_OBJ = 0x144d84708;
+static int qs_class(const GxQuery *q) {
+    uint64_t h = q->home;
+    if (h == QS_PASS) return 1;
+    if (h >= QS_CACHE && h < QS_CACHE + 0x800 * 0x30) { uint64_t o = (h - QS_CACHE) % 0x30; return o == 0x10 ? 2 : o == 0x18 ? 3 : 7; }
+    if (h >= QS_OBJ && h < QS_OBJ + 0x400 * 8) return 4;
+    if (h >= g_game_lo && h < g_game_hi) return 5;
+    return 6;
+}
 static bool oq_on() {
-    if (OQ.on < 0) { char v[8]; OQ.on = env_get("GUARDIANS_QUERIES", v, sizeof v) && v[0] >= '0' && v[0] <= '7' ? v[0] - '0' : 0; }   // 0 (default): the old answers; 6: counts real; 1: all GetData real, 5: + predication, 4: predication only, 2: overlaps uncounted (tests)
+    if (OQ.on < 0) { char v[8]; OQ.on = env_get("GUARDIANS_QUERIES", v, sizeof v) && v[0] >= '0' && v[0] <= '7' ? v[0] - '0' : 3; }   // 3 (default): the occlusion cache's counts real; 0: the old answers; 6: all counts real; 1: all GetData real, 5: + predication, 4: predication only, 2: overlaps uncounted (tests)
     return OQ.on > 0;
 }
+// mode 3: only the occlusion cache's counts (lights, lens flares) are counted on the GPU; every other query (the
+// instance boxes, the pass-wide count, the predicates) is not issued at all and answers as in mode 0
+static bool oq_gpu(const GxQuery *q) { return OQ.on != 3 || qs_class(q) == 2; }
 static bool oq_kind(const GxQuery *q) { return q->desc.Query == D3D11_QUERY_OCCLUSION || q->desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE; }
 static D3D12_QUERY_TYPE oq_type(const GxQuery *q) {
     return q->desc.Query == D3D11_QUERY_OCCLUSION ? D3D12_QUERY_TYPE_OCCLUSION : D3D12_QUERY_TYPE_BINARY_OCCLUSION;
@@ -151,7 +177,7 @@ static void oq_list_closing(DList *l) {
     }
 }
 static void rd_query_begin(GxContext *c, GxQuery *q) {
-    if (!q || !oq_kind(q) || !ctx_live(c)) return;
+    if (!q || !oq_kind(q) || !ctx_live(c) || !oq_gpu(q)) return;
     std::lock_guard<std::mutex> lk(G.lock);
     if (!oq_init()) return;
     if (q->oq_slot < 0) {
@@ -190,7 +216,7 @@ static void rd_query_begin(GxContext *c, GxQuery *q) {
     OQ.begun++;
 }
 static void rd_query_end(GxContext *c, GxQuery *q) {
-    if (!q || !oq_kind(q) || !ctx_live(c)) return;
+    if (!q || !oq_kind(q) || !ctx_live(c) || !oq_gpu(q)) return;
     std::lock_guard<std::mutex> lk(G.lock);
     if (!OQ.heap || q->oq_slot < 0) return;
     bool same = q->oq_active && q->oq_list == G.list_gen && G.open;
@@ -222,7 +248,7 @@ static HRESULT rd_query_get(GxQuery *q, void *data, UINT size, UINT flags) {
         if (q->desc.Query == D3D11_QUERY_OCCLUSION) { if (size >= 8) *(UINT64 *)data = 0; } else if (size >= 4) *(BOOL *)data = TRUE;
         return S_OK;
     }
-    if (OQ.on == 4 || (OQ.on == 6 && q->desc.Query != D3D11_QUERY_OCCLUSION)) {   // (6, the default: predicates answer "visible")
+    if (OQ.on == 4 || (OQ.on == 6 && q->desc.Query != D3D11_QUERY_OCCLUSION) || !oq_gpu(q)) {   // (6: predicates answer "visible"; 3: all but the cache's counts)
         if (q->desc.Query == D3D11_QUERY_OCCLUSION) { if (size >= 8) *(UINT64 *)data = 1; } else if (size >= 4) *(BOOL *)data = TRUE;
         return S_OK;
     }
@@ -270,6 +296,44 @@ static void oq_forget(GxQuery *q) {               // (the query object goes; its
     for (size_t i = 0; i < OQ.active.size(); i++) if (OQ.active[i] == q) { OQ.active[i] = OQ.active.back(); OQ.active.pop_back(); break; }
     OQ.free_slots.push_back((uint32_t)q->oq_slot);
     q->oq_slot = -1;
+}
+// GUARDIANS_QUERY_SITES=1 (diagnostic): which game code makes, begins, ends, reads and predicates on which queries,
+// summed per call site and written every 10 s (the query classes: qs_class, above oq_on).
+static bool qs_on() {
+    static int on = -1;
+    if (on < 0) { char v[8]; on = env_get("GUARDIANS_QUERY_SITES", v, sizeof v) && v[0] == '1' ? 1 : 0; }
+    return on == 1;
+}
+static const char *const QS_CLASS[] = {"?", "pass-wide count", "cache count", "cache predicate", "object predicate",
+                                       "kept in the game image", "kept on the heap", "cache (other field)"};
+static const char *const QS_WHAT[] ={"made", "Begin", "End", "GetData", "SetPredication(FALSE)", "SetPredication(TRUE)"};
+static std::mutex g_qs_lock;
+static std::map<std::tuple<int, uint64_t, uint64_t, int, int>, uint64_t> g_qs;   // (what, caller, made at, class, type) -> calls
+static void qs_note(int what, GxQuery *q, uint64_t caller) {
+    if (!q || !qs_on()) return;
+    std::lock_guard<std::mutex> lk(g_qs_lock);
+    g_qs[std::make_tuple(what, caller, q->made_from, qs_class(q), (int)q->desc.Query)]++;
+}
+static void qs_dump() {
+    if (!qs_on()) return;
+    static std::map<std::tuple<int, uint64_t, uint64_t, int, int>, uint64_t> last;
+    std::vector<std::pair<std::tuple<int, uint64_t, uint64_t, int, int>, uint64_t>> rows;
+    {
+        std::lock_guard<std::mutex> lk(g_qs_lock);
+        if (g_qs == last) return;
+        last = g_qs;
+        rows.assign(g_qs.begin(), g_qs.end());
+    }
+    auto off = [](uint64_t a) { return a >= g_game_lo && a < g_game_hi ? (unsigned long long)(a - g_game_lo) : (unsigned long long)a; };
+    hlog("own: query sites (%zu, totals since start):", rows.size());
+    int n = 0;
+    for (auto &r : rows) {
+        int what, cls, type; uint64_t caller, from;
+        std::tie(what, caller, from, cls, type) = r.first;
+        if (++n > 120) { hlog("own:   ... %zu more", rows.size() - 120); break; }
+        hlog("own:   %-21s from game+0x%llx: %llu  (%s, D3D11 query type %d, made at game+0x%llx)", QS_WHAT[what], off(caller),
+             (unsigned long long)r.second, QS_CLASS[cls], type, off(from));
+    }
 }
 static void oq_status() {                         // the status thread, every 10 s
     if (!OQ.heap) return;
