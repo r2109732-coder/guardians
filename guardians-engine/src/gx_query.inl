@@ -41,10 +41,12 @@ static FILE *g_qt_file;
 static uint64_t g_qt_frame = ~0ull;
 static std::vector<std::pair<int32_t, int>> g_qt_slots;   // (slot, 1 = count query) ended in the traced frame
 static const volatile uint64_t *g_qt_rb;
+static volatile bool g_qt_now;                    // (diagnostic) arm the trace at the next frame (GUARDIANS_QUERY_TRACE=flare)
 static bool qt_on() {
     static int armed = -1;
     static double at = 0;
-    if (armed < 0) { char v[16]; armed = env_get("GUARDIANS_QUERY_TRACE", v, sizeof v) ? 1 : 0; if (armed) at = atof(v); }
+    if (armed < 0) { char v[16]; armed = env_get("GUARDIANS_QUERY_TRACE", v, sizeof v) ? 1 : 0; if (armed) at = strcmp(v, "flare") ? atof(v) : 1e30; }
+    if (armed == 1 && g_qt_now) at = 0;
     if (armed == 1 && now_s() >= at) {
         armed = 2;
         g_qt_frame = G.frames + 1;
@@ -333,6 +335,73 @@ static void qs_dump() {
         if (++n > 120) { hlog("own:   ... %zu more", rows.size() - 120); break; }
         hlog("own:   %-21s from game+0x%llx: %llu  (%s, D3D11 query type %d, made at game+0x%llx)", QS_WHAT[what], off(caller),
              (unsigned long long)r.second, QS_CLASS[cls], type, off(from));
+    }
+}
+// GUARDIANS_FLARE_DIAG=1 (diagnostic): the lens flares' occlusion factor, read from the game's own data once a frame.
+// The game draws each flare at count / expected (game+0x6452a4; Forge the same): count = what its occlusion test
+// counted (the occlusion cache entry keyed (view * 9, flare, 0), count at +4), expected = the test's area in pixels
+// the CPU worked out (flare record +0x4c), both raised to 10 when below; no upper limit. Logs every flare drawn with a
+// factor over 1.2 (at most 200 lines) and, every second, the largest factor seen.
+static bool flare_diag_on() {
+    static int on = -1;
+    if (on < 0) { char v[8]; on = env_get("GUARDIANS_FLARE_DIAG", v, sizeof v) && v[0] == '1' ? 1 : 0; }
+    return on == 1;
+}
+// each flare test's quad as the GPU draws it (flare_quad_note in gx_render.inl: its corners projected on the CPU the way
+// the test's vertex shader does): area in pixels, the part inside the viewport (bounding box), by the test's query object
+struct FlareQuad { float area, onscreen; uint64_t frame; };
+static std::mutex g_fq_lock;
+static std::unordered_map<const void *, FlareQuad> g_fq;
+static void flare_diag_tick() {
+    if (!flare_diag_on()) return;
+    const uint8_t *recs = (const uint8_t *)0x1451b87d8ull, *cache = (const uint8_t *)QS_CACHE;
+    const int32_t *stamp = (const int32_t *)0x1451c6fd8ull;
+    if (!readable(recs, 0x200 * 0x70) || !readable(cache, 0x800 * 0x30) || !readable(stamp, 4)) return;
+    static int lines;
+    static double sec_t;
+    static float sec_max;
+    static int sec_n;
+    int32_t now = *stamp;
+    for (int i = 0; i < 0x200; i++) {
+        const uint8_t *r = recs + i * 0x70;
+        if (*(const int32_t *)(r + 0x48) != now) continue;
+        int32_t expected = *(const int32_t *)(r + 0x4c);
+        for (int s = 0; s < 0x800; s++) {
+            const uint8_t *e = cache + s * 0x30;
+            if (*(const int32_t *)(e + 0x24) != i || *(const int32_t *)(e + 0x28) != 0 || *(const int32_t *)(e + 0x20) % 9 || !e[1]) continue;
+            int32_t c = *(const int32_t *)(e + 4), cc = (c >= 1 && c <= 9) ? 10 : c, n = expected < 10 ? 10 : expected;
+            float f = (float)cc / (float)n;
+            sec_n++;
+            if (f > sec_max) {
+                sec_max = f;
+                if (f > 1.2f && lines < 400) {
+                    lines++;
+                    FlareQuad fq = {-1, -1, 0};
+                    {
+                        std::lock_guard<std::mutex> g(g_fq_lock);
+                        auto it = g_fq.find(*(const void *const *)(e + 0x10));
+                        if (it != g_fq.end()) fq = it->second;
+                    }
+                    hlog("own: flare %d: factor %.2f (counted %d, expected %d; key %d, cache slot %d, frame %llu); its test quad as drawn: "
+                         "%.1f px, %.1f on screen (frame %llu)", i, f, c, expected, *(const int32_t *)(e + 0x20), s, (unsigned long long)G.frames,
+                         fq.area, fq.onscreen, (unsigned long long)fq.frame);
+                }
+            }
+            if (f > 5.0f && now_s() > 60) g_qt_now = true;   // GUARDIANS_QUERY_TRACE=flare: trace the next frame
+        }
+    }
+    if (now_s() - sec_t >= 1.0) {
+        // the render camera (game+0x640ca8: [0x144d698b0 + index * 8], index at 0x144545e5c): its viewport rectangle at
+        // +0x168 (x0, y0, x1, y1 as int16) is what the game sizes the flares' expected areas by
+        int16_t vr[4] = {};
+        const int32_t *ci = (const int32_t *)0x144545e5cull;
+        if (readable(ci, 4) && *ci >= 0 && *ci < 64) {
+            const uint8_t *const *slot = (const uint8_t *const *)(0x144d698b0ull + (uint64_t)*ci * 8);
+            if (readable(slot, 8) && *slot && readable(*slot + 0x168, 8)) memcpy(vr, *slot + 0x168, 8);
+        }
+        if (sec_n) hlog("own: flares: %d drawn-with-a-result in the last second, largest factor %.2f; camera viewport %d,%d..%d,%d",
+                        sec_n, sec_max, vr[0], vr[1], vr[2], vr[3]);
+        sec_t = now_s(); sec_max = 0; sec_n = 0;
     }
 }
 static void oq_status() {                         // the status thread, every 10 s

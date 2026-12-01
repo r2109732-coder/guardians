@@ -155,6 +155,7 @@ struct DList {
     struct Memcpy { uint8_t *d; const uint8_t *s; uint64_t n, h; };
     void CopyBytes(uint8_t *d, const uint8_t *src, uint64_t n, uint64_t h) { *put<Memcpy>(DO_MEMCPY) = {d, src, n, h}; }
     // ---- ours: the frame into the swap chain's current back buffer (chosen when it is played: the worker presents)
-    void BackbufferCopy(ID3D12Resource *src) { *put<ID3D12Resource *>(DO_BBCOPY) = src; }
+    struct BbCopy { ID3D12Resource *src; uint64_t frame; };   // frame: the game's frame it shows (diagnostics)
+    void BackbufferCopy(ID3D12Resource *src, uint64_t frame) { *put<BbCopy>(DO_BBCOPY) = {src, frame}; }
     void BackbufferClear(const FLOAT c[4]) { memcpy(put(DO_BBCLEAR, 16), c, 16); }
 };

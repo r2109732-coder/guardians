@@ -2816,6 +2816,154 @@ static void note_first_gpu_write(GxResource *r, const char *how) {   // (diagnos
 static thread_local UINT g_ind_off;
 static thread_local bool g_ind_indexed;
 static ID3D12CommandSignature *g_sig_draw[2];
+// GUARDIANS_LUMA=1 (diagnostic): each frame's (VS, PS) pairs with their draw counts, first render target and blend,
+// kept for the last 160 frames, so a flash the brightness probe finds (gx.cpp luma_read) can be told apart by what
+// was drawn in it: fsl_report lists the pairs new in the flash frames or drawn much more often than just before.
+struct FslKey { uint64_t vs, ps; bool operator<(const FslKey &o) const { return vs != o.vs ? vs < o.vs : ps < o.ps; } };
+struct FslVal { uint32_t draws, rtw, rth, rtf, nrt, blend, src, dst, op; };
+static int g_fsl_on = -1;
+static std::map<FslKey, FslVal> g_fsl_cur;
+static std::mutex g_fsl_lock;
+static std::deque<std::pair<uint64_t, std::map<FslKey, FslVal>>> g_fsl_frames;
+static bool fsl_on() {
+    if (g_fsl_on < 0) { char v[8]; g_fsl_on = env_get("GUARDIANS_LUMA", v, sizeof v) && v[0] == '2' ? 1 : 0; }
+    return g_fsl_on == 1;
+}
+// a frame dump of the next frame asked for (gx_dump.inl's dump_present arms it): GUARDIANS_LUMA_DUMP=<seconds> (the
+// first flash after that time, gx.cpp luma_read) or GUARDIANS_DUMP_ON_PS=<hash> (the first draw with that pixel
+// shader after 60 s, fsl_note)
+static volatile LONG g_luma_dump_req;
+static void fsl_note(RState *rs) {
+    if (!fsl_on()) return;
+    FslKey k{rs->st[ST_VS].shader ? rs->st[ST_VS].shader->hash : 0, rs->st[ST_PS].shader ? rs->st[ST_PS].shader->hash : 0};
+    {   // every shader drawn with, once: its bytecode to data\logs\shaders (offline reading)
+        static std::set<uint64_t> saved;
+        for (int s = 0; s < 2; s++) {
+            GxShader *sh = rs->st[s ? ST_PS : ST_VS].shader;
+            if (!sh || !saved.insert(sh->hash ^ (uint64_t)s).second) continue;
+            std::wstring dir = std::wstring(g_dir) + L"data\\logs\\shaders";
+            CreateDirectoryW(dir.c_str(), NULL);
+            wchar_t path[MAX_PATH + 64];
+            swprintf(path, sizeof path / sizeof *path, L"%ls\\%ls-%016llx.dxbc", dir.c_str(), s ? L"ps" : L"vs", (unsigned long long)sh->hash);
+            FILE *f = _wfopen(path, L"wb");
+            if (f) { fwrite(sh->code, 1, sh->len, f); fclose(f); }
+        }
+        static std::vector<uint64_t> dump_ps;     // (a comma list: the first of them drawn)
+        static bool dump_ps_read;
+        static double dump_ps_after = 60;         // GUARDIANS_DUMP_ON_PS_AFTER=<seconds>
+        if (!dump_ps_read) {
+            dump_ps_read = true;
+            char v[200] = {};
+            if (env_get("GUARDIANS_DUMP_ON_PS", v, sizeof v))
+                for (char *t = strtok(v, ","); t; t = strtok(NULL, ",")) dump_ps.push_back(strtoull(t, NULL, 16));
+            if (env_get("GUARDIANS_DUMP_ON_PS_AFTER", v, sizeof v)) dump_ps_after = atof(v);
+        }
+        if (!dump_ps.empty() && std::find(dump_ps.begin(), dump_ps.end(), k.ps) != dump_ps.end() && now_s() > dump_ps_after) {
+            dump_ps.clear();                      // once
+            InterlockedExchange(&g_luma_dump_req, 1);
+            hlog("own: PS %016llx drawn: a frame dump of the next frame asked for (GUARDIANS_DUMP_ON_PS)", (unsigned long long)k.ps);
+        }
+    }
+    FslVal &v = g_fsl_cur[k];
+    if (!v.draws) {
+        GxResource *r = rs->nrtv && rs->rtv[0] ? rs->rtv[0]->res : NULL;
+        if (r && r->dim == 3) { v.rtw = r->t2.Width; v.rth = r->t2.Height; v.rtf = (uint32_t)res_format(r); }
+        v.nrt = rs->nrtv;
+        const D3D11_BLEND_DESC *bd = rs->blend ? (const D3D11_BLEND_DESC *)rs->blend->desc : NULL;
+        if (bd) { v.blend = bd->RenderTarget[0].BlendEnable; v.src = bd->RenderTarget[0].SrcBlend; v.dst = bd->RenderTarget[0].DestBlend; v.op = bd->RenderTarget[0].BlendOp; }
+    }
+    v.draws++;
+}
+static void fsl_frame_end(uint64_t frame) {
+    if (!fsl_on()) return;
+    std::lock_guard<std::mutex> g(g_fsl_lock);
+    g_fsl_frames.emplace_back(frame, std::move(g_fsl_cur));
+    g_fsl_cur.clear();
+    while (g_fsl_frames.size() > 160) g_fsl_frames.pop_front();
+}
+// a flash in frames [f0, f1]: the pairs drawn then but not in frames [f0 - 40, f0 - 6], or many times more often
+static void fsl_report(uint64_t f0, uint64_t f1) {
+    std::map<FslKey, FslVal> in, before;
+    int nin = 0, nbefore = 0;
+    {
+        std::lock_guard<std::mutex> g(g_fsl_lock);
+        for (auto &fr : g_fsl_frames) {
+            bool a = fr.first >= f0 && fr.first <= f1, b = fr.first + 40 >= f0 && fr.first + 6 <= f0;
+            if (!a && !b) continue;
+            (a ? nin : nbefore)++;
+            for (auto &kv : fr.second) {
+                FslVal &t = (a ? in : before)[kv.first];
+                uint32_t d = t.draws;
+                t = kv.second;
+                t.draws = d + kv.second.draws;
+            }
+        }
+    }
+    hlog("own: [luma] flash in frames %llu-%llu (%d of them kept; %d frames before): the shaders new or much busier in it:",
+         (unsigned long long)f0, (unsigned long long)f1, nin, nbefore);
+    int n = 0;
+    for (auto &kv : in) {
+        auto it = before.find(kv.first);
+        double a = nin ? (double)kv.second.draws / nin : 0, b = it != before.end() && nbefore ? (double)it->second.draws / nbefore : 0;
+        if (b > 0 && a < b * 2 + 2) continue;
+        if (++n > 40) break;
+        const FslVal &v = kv.second;
+        hlog("own:   VS %016llx PS %016llx: %.1f draws a frame (before %.1f), rt0 %ux%u fmt %u (%u targets), blend %u src %u dst %u op %u",
+             (unsigned long long)kv.first.vs, (unsigned long long)kv.first.ps, a, b, v.rtw, v.rth, v.rtf, v.nrt, v.blend, v.src, v.dst, v.op);
+    }
+    if (!n) hlog("own:   (none)");
+}
+// GUARDIANS_FLARE_DIAG=1 (diagnostic): a lens flare's occlusion test (VS ...c7ad7ce4: 4 vertices, a count query
+// counting) projected on the CPU as its vertex shader does - world = cb4 row (cb9[3].x * 3 + j) . (v0 * cb9[0] + cb9[1])
+// + cb4 row .w - cb8[7], clip = cb8[19..22] . world - and its pixel area kept for flare_diag_tick (gx_query.inl)
+static void flare_quad_note(RState *rs, DrawKind k, UINT a, UINT b) {
+    if (!flare_diag_on() || k != DK_DRAW || a != 4) return;
+    const StageState &st = rs->st[ST_VS];
+    if (!st.shader || (uint32_t)st.shader->hash != 0xc7ad7ce4u || OQ.active.size() != 1) return;
+    GxResource *c4 = st.cb[4], *c8 = st.cb[8], *c9 = st.cb[9], *vb = rs->vb[0];
+    if (!c4 || !c8 || !c9 || !vb || !rs->layout || rs->layout->elems.empty() || c4->dim != 1 || c8->dim != 1 || c9->dim != 1 || vb->dim != 1) return;
+    const D3D11_INPUT_ELEMENT_DESC &el = rs->layout->elems[0];
+    static int told;
+    if (!told++) {
+        std::string t;
+        for (size_t i = 0; i < rs->layout->elems.size(); i++) {
+            const D3D11_INPUT_ELEMENT_DESC &x = rs->layout->elems[i];
+            char s[120];
+            snprintf(s, sizeof s, " [%s%u fmt %u slot %u +%u]", i < rs->layout->names.size() ? rs->layout->names[i].c_str() : "?", x.SemanticIndex,
+                     (unsigned)x.Format, x.InputSlot, x.AlignedByteOffset);
+            t += s;
+        }
+        hlog("own: flare test draw: layout%s; vb0 %u B stride %u offset %u; cb4 +%u cb8 +%u cb9 +%u", t.c_str(), vb->bd.ByteWidth, rs->vb_stride[0],
+             rs->vb_off[0], st.cb_off[4], st.cb_off[8], st.cb_off[9]);
+    }
+    if (el.InputSlot != 0 || !rs->vb_stride[0]) return;
+    uint64_t vo = (uint64_t)rs->vb_off[0] + (uint64_t)b * rs->vb_stride[0] + el.AlignedByteOffset, vn = 3ull * rs->vb_stride[0] + 12;
+    if (st.cb_off[9] + 64 > c9->bd.ByteWidth || st.cb_off[8] + 23 * 16 > c8->bd.ByteWidth || vo + vn > vb->bd.ByteWidth) return;
+    const float *C9 = (const float *)(res_cpu(c9) + st.cb_off[9]), *C8 = (const float *)(res_cpu(c8) + st.cb_off[8]);
+    int32_t base = ((const int32_t *)C9)[12] * 3;
+    if (base < 0 || st.cb_off[4] + (uint64_t)(base + 3) * 16 > c4->bd.ByteWidth) return;
+    const float *C4 = (const float *)(res_cpu(c4) + st.cb_off[4]) + base * 4;
+    float px[4], py[4];
+    for (int i = 0; i < 4; i++) {
+        const float *v = (const float *)(res_cpu(vb) + vo + (uint64_t)i * rs->vb_stride[0]);
+        float m[3] = {v[0] * C9[0] + C9[4], v[1] * C9[1] + C9[5], v[2] * C9[2] + C9[6]}, w[4];
+        for (int j = 0; j < 3; j++) w[j] = m[0] * C4[j * 4] + m[1] * C4[j * 4 + 1] + m[2] * C4[j * 4 + 2] + C4[j * 4 + 3] - C8[7 * 4 + j];
+        w[3] = 1;
+        float cl[4];
+        for (int r = 0; r < 4; r++) cl[r] = w[0] * C8[(19 + r) * 4] + w[1] * C8[(19 + r) * 4 + 1] + w[2] * C8[(19 + r) * 4 + 2] + C8[(19 + r) * 4 + 3];
+        if (!(cl[3] > 1e-6f)) return;              // (a corner behind the camera: not measured)
+        px[i] = (cl[0] / cl[3] * 0.5f + 0.5f) * rs->vp[0].Width + rs->vp[0].TopLeftX;
+        py[i] = (0.5f - cl[1] / cl[3] * 0.5f) * rs->vp[0].Height + rs->vp[0].TopLeftY;
+    }
+    auto tri = [&](int p, int q, int r) { return fabsf((px[q] - px[p]) * (py[r] - py[p]) - (px[r] - px[p]) * (py[q] - py[p])) * 0.5f; };
+    float area = tri(0, 1, 2) + tri(1, 3, 2);      // (a strip: 0 1 2, 1 3 2)
+    float x0 = std::min(std::min(px[0], px[1]), std::min(px[2], px[3])), x1 = std::max(std::max(px[0], px[1]), std::max(px[2], px[3]));
+    float y0 = std::min(std::min(py[0], py[1]), std::min(py[2], py[3])), y1 = std::max(std::max(py[0], py[1]), std::max(py[2], py[3]));
+    float vx0 = rs->vp[0].TopLeftX, vy0 = rs->vp[0].TopLeftY, vx1 = vx0 + rs->vp[0].Width, vy1 = vy0 + rs->vp[0].Height;
+    float on = std::max(0.f, std::min(x1, vx1) - std::max(x0, vx0)) * std::max(0.f, std::min(y1, vy1) - std::max(y0, vy0));
+    std::lock_guard<std::mutex> g(g_fq_lock);
+    g_fq[OQ.active[0]] = FlareQuad{area, on, G.frames};
+}
 static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UINT e) {
     if (!ctx_live(c)) return;
     if (!a || ((k == DK_INSTANCED || k == DK_INDEXED_INSTANCED) && !b)) return;      // nothing to draw
@@ -3446,6 +3594,8 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
         l->SetMarker(0, mk, (UINT)(n + 1) * 2);
     }
     bool predicated = oq_predicate_begin(l, rs->pred, rs->pred_value);   // under the game's SetPredication: skipped on the GPU (gx_query.inl)
+    flare_quad_note(rs, k, a, b);                  // (GUARDIANS_FLARE_DIAG)
+    fsl_note(rs);                                 // (GUARDIANS_LUMA)
     if (qt_on()) {
         const D3D11_DEPTH_STENCIL_DESC *z = rs->depth ? (const D3D11_DEPTH_STENCIL_DESC *)rs->depth->desc : NULL;
         const D3D11_RASTERIZER_DESC *rz = rs->raster ? (const D3D11_RASTERIZER_DESC *)rs->raster->desc : NULL;
@@ -4075,7 +4225,8 @@ static bool rd_present_copy(ID3D12Resource *bb) {
     bool pass = out_ready(bb);
     if (pass) out_pass(l, G.last_sc);
     else res_barrier(l, G.last_sc->g, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    l->BackbufferCopy(pass ? OPASS.tex : G.last_sc->g->r);   // into the back buffer current when it is played
+    l->BackbufferCopy(pass ? OPASS.tex : G.last_sc->g->r, G.frames);   // into the back buffer current when it is played
+    fsl_frame_end(G.frames);                      // (GUARDIANS_LUMA: this frame's shaders kept for the flash report)
     untile_release_held();
     late_src_check();
     if (!g_ind_drops.empty()) {                   // (diagnostic) the dropped indirect draws' arguments now
@@ -4102,6 +4253,7 @@ static bool rd_present_copy(ID3D12Resource *bb) {
     }
     tex_audit_tick();
     tex_watch_tick();
+    flare_diag_tick();
     G.untile_bytes_frame = 0;
     gp_report();
     gp_frame_start();

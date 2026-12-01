@@ -1106,7 +1106,18 @@ static HRESULT STDMETHODCALLTYPE dev_create_sampler_x(GxDevice *d, const uint32_
     if (!descx) return E_INVALIDARG;
     return make_state(d, 67, descx + 4, sizeof(D3D11_SAMPLER_DESC), descx, out);
 }
-static HRESULT STDMETHODCALLTYPE dev_create_depth_x(GxDevice *d, const void *descx, void **out) { return make_state(d, 70, descx, sizeof(D3D11_DEPTH_STENCIL_DESC), NULL, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_depth_x(GxDevice *d, const void *descx, void **out) {
+    static int dump = -1;                         // GUARDIANS_DSX_LOG=1 (diagnostic): each X description's words, the extra fields too
+    if (dump < 0) { char v[8]; dump = env_get("GUARDIANS_DSX_LOG", v, sizeof v) && v[0] == '1' ? 1 : 0; }
+    if (dump && descx && readable(descx, 96)) {
+        const uint32_t *w = (const uint32_t *)descx;
+        char line[400];
+        int m = 0;
+        for (int i = 0; i < 24; i++) m += snprintf(line + m, sizeof line - m, "%s%08x", i == 13 ? " | " : " ", w[i]);
+        hlog("own: depth-stencil X from %p:%s", __builtin_return_address(0), line);
+    }
+    return make_state(d, 70, descx, sizeof(D3D11_DEPTH_STENCIL_DESC), NULL, out);
+}
 static HRESULT make_query(GxDevice *d, const D3D11_QUERY_DESC *desc, bool pred, void **out, uint64_t from) {
     GxQuery *q = new GxQuery();
     obj_init(q, d, VT_QUERY, C_QUERY);
@@ -2461,10 +2472,129 @@ static void pw_wait_bb(UINT i) {
     g_pr.fence->SetEventOnCompletion(g_pr.fv[i], g_pw_ev);
     WaitForSingleObject(g_pw_ev, 1000);
 }
+// GUARDIANS_LUMA=1 (diagnostic): how bright every shown frame is, from a 16 x 9 grid of its pixels copied into a
+// readback buffer with the frame and read when that back buffer comes round again (its fence passed). A frame much
+// brighter than the running average is logged ("[luma]"), and once a second the average, the brightest frame and how
+// many frames stood out - short full-screen flashes show up here without screenshots.
+static const int LUMA_GX = 16, LUMA_GY = 9, LUMA_N = LUMA_GX * LUMA_GY;
+static struct { int on = -1; ID3D12Resource *rb; const uint8_t *map; bool pending[3]; double t[3]; uint64_t frame[3]; } g_luma;
+static void luma_read(UINT i) {
+    if (g_luma.on < 1 || !g_luma.pending[i]) return;
+    g_luma.pending[i] = false;
+    const uint8_t *p = g_luma.map + (size_t)i * LUMA_N * 512;
+    double sum = 0, wsum = 0;
+    for (int k = 0; k < LUMA_N; k++) {
+        uint32_t v;
+        memcpy(&v, p + (size_t)k * 512, 4);
+        sum += (double)((v & 1023) + ((v >> 10) & 1023) + ((v >> 20) & 1023)) / (3.0 * 1023.0);
+        wsum += ((double)(v & 1023) - (double)((v >> 20) & 1023)) / 1023.0;   // warmth: red minus blue
+    }
+    double m = sum / LUMA_N, warm = wsum / LUMA_N, t = g_luma.t[i];
+    // GUARDIANS_LUMA_WARM=1: a frame stands out by a jump in warmth (red minus blue: an orange or yellow wash) instead
+    static int warm_mode = -1;
+    if (warm_mode < 0) { char v[8]; warm_mode = env_get("GUARDIANS_LUMA_WARM", v, sizeof v) && v[0] == '1' ? 1 : 0; }
+    static double whist[60];
+    static int whn;
+    double wmed = warm;
+    if (whn >= 60) { double s[60]; memcpy(s, whist, sizeof s); std::nth_element(s, s + 30, s + 60); wmed = s[30]; }
+    whist[whn++ % 60] = warm;
+    // a frame stands out when it is much brighter than the median of the 60 frames before it
+    static double hist[60], sec_t, sec_sum, sec_max;
+    static int hn, sec_n, sec_bright, lines;
+    static std::string vals;
+    double med = m;
+    if (hn >= 60) {
+        double s[60];
+        memcpy(s, hist, sizeof s);
+        std::nth_element(s, s + 30, s + 60);
+        med = s[30];
+    }
+    hist[hn++ % 60] = m;
+    static bool was_bright;
+    static double shot_t = -10;
+    static int shots;
+    bool is_bright = hn > 60 && m > med + 0.12 && m > med * 1.3, is_warm = whn > 60 && warm > wmed + 0.05 && warm > 0.03;
+    bool bright = warm_mode ? is_warm : g_luma.on == 1 ? is_bright || is_warm : is_bright;
+    if (bright) {
+        sec_bright++;
+        if (lines++ < 3000) hlog("own: [luma] %.3f s: frame brightness %.3f (the last half second's median %.3f), warmth %.3f (median %.3f)", t, m, med, warm, wmed);
+        // the start of a bright run: a screenshot of the next presented frame (a few frames on: still inside most flashes)
+        static double dump_after = -2;
+        static int run_len;
+        run_len = was_bright ? run_len + 1 : 1;
+        if (dump_after < -1) { char v[16]; dump_after = env_get("GUARDIANS_LUMA_DUMP", v, sizeof v) ? atof(v) : -1; }
+        if (run_len == 4 && dump_after >= 0 && t >= dump_after) {   // (a run 4 frames long: likely still on when the dump comes)
+            dump_after = -1;                      // once
+            InterlockedExchange(&g_luma_dump_req, 1);
+            hlog("own: [luma] %.3f s: a frame dump of the next frame asked for (this is frame %llu, the game is at %llu)", t,
+                 (unsigned long long)g_luma.frame[i], (unsigned long long)G.frames);
+        } else if (g_luma.on == 2 && !was_bright && t - shot_t >= 3 && shots < 12) {
+            shot_t = t;
+            shots++;
+            std::wstring dir = std::wstring(g_dir) + L"data\\logs\\luma";
+            CreateDirectoryW(dir.c_str(), NULL);
+            char nm[48];
+            snprintf(nm, sizeof nm, "flash-%.1fs", t);
+            gx_shot_request(dir.c_str(), nm);
+        }
+    }
+    // a bright run that just ended: what was drawn in it (fsl_report, gx_render.inl)
+    static uint64_t run0, run1;
+    static int reports;
+    if (bright && !was_bright) run0 = g_luma.frame[i];
+    if (bright) run1 = g_luma.frame[i];
+    if (g_luma.on == 2 && !bright && was_bright && reports < 20) { reports++; fsl_report(run0, run1); }
+    was_bright = bright;
+    sec_sum += m; sec_n++;
+    if (m > sec_max) sec_max = m;
+    char v[8];
+    snprintf(v, sizeof v, " %d", (int)(m * 100 + 0.5));
+    vals += v;
+    if (t - sec_t >= 1.0) {
+        if (g_luma.on == 2) hlog("own: luma: %d frames, average %.3f, brightest %.3f, %d standing out; frames (x100):%s", sec_n, sec_n ? sec_sum / sec_n : 0.0,
+             sec_max, sec_bright, vals.c_str());
+        sec_t = t; sec_sum = 0; sec_max = 0; sec_n = 0; sec_bright = 0;
+        vals.clear();
+    }
+}
+static void luma_copy(ID3D12GraphicsCommandList *l, ID3D12Resource *src, UINT i) {
+    if (g_luma.on < 0) {
+        char v[8];
+        g_luma.on = env_get("GUARDIANS_LUMA", v, sizeof v) ? atoi(v) : 0;   // 1: flash frames logged; 2: also every frame's value, the
+        if (g_luma.on < 0 || g_luma.on > 2) g_luma.on = 0;                    // shaders of each flash and screenshots (tests)
+        if (g_luma.on) {
+            D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
+            D3D12_RESOURCE_DESC bd = {};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = 3ull * LUMA_N * 512; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+            bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            void *m = NULL;
+            if (FAILED(g_dev->d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, __uuidof(ID3D12Resource),
+                                                           (void **)&g_luma.rb)) || FAILED(g_luma.rb->Map(0, NULL, &m)) || !m) g_luma.on = 0;
+            else { g_luma.map = (const uint8_t *)m; hlog("own: luma: every shown frame's brightness measured (GUARDIANS_LUMA)"); }
+        }
+    }
+    if (g_luma.on < 1) return;
+    D3D12_RESOURCE_DESC sd = src->GetDesc();
+    if (sd.Format != DXGI_FORMAT_R10G10B10A2_UNORM || sd.Width < LUMA_GX * 2 || sd.Height < LUMA_GY * 2) return;
+    D3D12_TEXTURE_COPY_LOCATION s = {}, d = {};
+    s.pResource = src; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; s.SubresourceIndex = 0;
+    d.pResource = g_luma.rb; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    d.PlacedFootprint.Footprint = {DXGI_FORMAT_R10G10B10A2_UNORM, 1, 1, 1, 256};
+    for (int k = 0; k < LUMA_N; k++) {
+        UINT x = (UINT)((k % LUMA_GX) * 2 + 1) * (UINT)sd.Width / (LUMA_GX * 2), y = (UINT)((k / LUMA_GX) * 2 + 1) * sd.Height / (LUMA_GY * 2);
+        D3D12_BOX b = {x, y, 0, x + 1, y + 1, 1};
+        d.PlacedFootprint.Offset = ((uint64_t)i * LUMA_N + k) * 512;
+        l->CopyTextureRegion(&d, 0, 0, 0, &s, &b);
+    }
+    g_luma.pending[i] = true;
+    g_luma.t[i] = now_s();
+    g_luma.frame[i] = g_bb_frame;
+}
 static void pw_backbuffer_copy(ID3D12GraphicsCommandList *l, ID3D12Resource *src) {
     UINT i = g_pr.headless ? g_pr.hb_i : g_pr.sc->GetCurrentBackBufferIndex();
     g_pw_i = i;
     pw_wait_bb(i);
+    luma_read(i);                                 // (GUARDIANS_LUMA: the last frame through this back buffer)
     ID3D12Resource *bb = g_pr.bb[i];
     if (!bb || !src) return;
     D3D12_RESOURCE_DESC sd = src->GetDesc(), bd = bb->GetDesc();
@@ -2481,6 +2611,7 @@ static void pw_backbuffer_copy(ID3D12GraphicsCommandList *l, ID3D12Resource *src
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
     l->ResourceBarrier(1, &b);
     l->CopyResource(bb, src);
+    luma_copy(l, src, i);                         // (GUARDIANS_LUMA)
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     l->ResourceBarrier(1, &b);
 }
@@ -2794,6 +2925,20 @@ uint64_t gx_present_array(uint64_t sync, uint64_t a2, uint64_t a3, uint64_t a4, 
             const uint32_t *w = (const uint32_t *)args[i];
             hlog("own:   arg %d -> %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", i + 2, w[0], w[1], w[2], w[3],
                  w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+        }
+    }
+    {   // the plane's source rectangle and scale (the console's display-plane scaler: dynamic resolution) - logged on change
+        static uint32_t last[6];
+        static int changes;
+        if (a6 >= 0x10000 && readable((const void *)a6, 40)) {
+            const uint32_t *w = (const uint32_t *)a6;
+            uint32_t now6[6] = {w[2], w[3], w[4], w[5], w[8], w[9]};
+            if (memcmp(now6, last, sizeof last) && changes++ < 2000) {
+                float sx, sy;
+                memcpy(&sx, &w[8], 4); memcpy(&sy, &w[9], 4);
+                hlog("own: present plane: source %u,%u..%u,%u, scale %.4f x %.4f", w[2], w[3], w[4], w[5], sx, sy);
+            }
+            memcpy(last, now6, sizeof last);
         }
     }
     uint64_t t0 = qpc_now();

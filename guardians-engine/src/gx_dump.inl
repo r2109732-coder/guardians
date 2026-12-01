@@ -29,7 +29,7 @@ struct DumpDraw { int kind; UINT a, b, topo, nrt, rt0, dsf, nvb, vb0; uint64_t v
 static ID3D12QueryHeap *g_dq_heap;
 static ID3D12Resource *g_dq_rb;
 static std::vector<DumpDraw> g_dq;
-static const UINT DQ_MAX = 4096;
+static const UINT DQ_MAX = 16384;
 static int dump_draw_begin(DList *l, RState *rs, int kind, UINT a, UINT b, D3D12_PRIMITIVE_TOPOLOGY topo,
                            UINT nrt, DXGI_FORMAT rt0, DXGI_FORMAT dsf, UINT nvb, UINT vb0) {
     if (D.state != 2 || g_dq.size() >= DQ_MAX) return -1;
@@ -546,6 +546,11 @@ static void shots_present(DList *l, GxResource *presented) {
 // at present (G.lock held): arm -> capture the next frame -> write
 static void dump_present(DList *l, GxResource *presented) {
     shots_present(l, presented);
+    if (InterlockedExchange(&g_luma_dump_req, 0) && D.state == 0) {
+        D.at = 0;
+        D.state = 1;
+        hlog("own: frame dump armed by a flash (GUARDIANS_LUMA_DUMP)");
+    }
     if (D.state == 1 && now_s() >= D.at) { D.state = 2; D.cur = NULL; D.seq = 0; hlog("own: frame dump: capturing frame %llu", (unsigned long long)G.frames); return; }
     if (D.state != 2) return;
     if (D.cur) dump_shot(l, D.cur, "last");

@@ -9,6 +9,7 @@ static void pw_present(UINT sync);
 static bool safe_copy(uint8_t *dst, const uint8_t *src, size_t n);       // gx_render.inl: fault-safe reads of the title's memory
 static uint64_t bytes_hash(const uint8_t *p, size_t n);
 static volatile int64_t g_dw_late_bytes, g_dw_late_n;                  // GUARDIANS_PROF=2: bytes that changed between the draw and the copy
+static uint64_t g_bb_frame;                       // the game's frame the back-buffer copy being played shows (worker thread)
 
 static void dl_play(const DList *d, ID3D12GraphicsCommandList *l) {
     const uint8_t *p = d->b.data(), *end = p + d->n;
@@ -84,7 +85,12 @@ static void dl_play(const DList *d, ID3D12GraphicsCommandList *l) {
             if (!safe_copy(x->d, x->s, x->n)) memset(x->d, 0, x->n);   // (the memory went away: zeros)
             break;
         }
-        case DO_BBCOPY: pw_backbuffer_copy(l, *(ID3D12Resource *const *)a); break;
+        case DO_BBCOPY: {
+            const DList::BbCopy *x = (const DList::BbCopy *)a;
+            g_bb_frame = x->frame;
+            pw_backbuffer_copy(l, x->src);
+            break;
+        }
         case DO_BBCLEAR: pw_backbuffer_clear(l, (const FLOAT *)a); break;
         default: break;
         }
