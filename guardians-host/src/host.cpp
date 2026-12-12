@@ -650,6 +650,23 @@ static void keep_previous_logs() {
     }
 }
 
+// In play the game comes before background programs (a build, an encoder): its threads are pinned to seven cores as on
+// the console, so whatever else Windows puts on those cores takes time straight out of the frame. Above normal, not high:
+// the game's render thread spins on fences and must not starve Windows' own threads. Windows 11 is also told not to
+// slow the process down or ignore its timer. Test runs (GUARDIANS_BACKGROUND) stay at normal priority.
+// GUARDIANS_PRIORITY=normal|above|high overrides it.
+static void play_priority() {
+    wchar_t v[16] = L"", bg[8] = L"";
+    GetEnvironmentVariableW(L"GUARDIANS_PRIORITY", v, 16);
+    bool test = GetEnvironmentVariableW(L"GUARDIANS_BACKGROUND", bg, 8) && bg[0] == L'1';
+    DWORD cls = !_wcsicmp(v, L"high") ? HIGH_PRIORITY_CLASS : !_wcsicmp(v, L"above") ? ABOVE_NORMAL_PRIORITY_CLASS
+              : !_wcsicmp(v, L"normal") || test ? NORMAL_PRIORITY_CLASS : ABOVE_NORMAL_PRIORITY_CLASS;
+    BOOL ok = SetPriorityClass(GetCurrentProcess(), cls);
+    struct { ULONG version, control, state; } pt = {1, 1 | 4, 0};   // PROCESS_POWER_THROTTLING_STATE: execution speed, timer resolution: never
+    BOOL ok2 = SetProcessInformation(GetCurrentProcess(), (PROCESS_INFORMATION_CLASS)4 /* ProcessPowerThrottling */, &pt, sizeof pt);
+    hlog("priority: %s%s; Windows' power throttling %s", cls == HIGH_PRIORITY_CLASS ? "high" : cls == ABOVE_NORMAL_PRIORITY_CLASS ? "above normal" : "normal",
+         ok ? "" : " (refused)", ok2 ? "off" : "left as it is");
+}
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // Per-monitor DPI aware: the window, the swap chain and the launcher in the display's real pixels. Without it a
     // scaled display (a 4K screen at 225%) gave a 1707x960 fullscreen window: the 4K picture shrunk, then stretched.
@@ -702,6 +719,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return 1;
     }
     hlog("game: %s in %s", narrow(g_exe).c_str(), narrow(g_game).c_str());
+    play_priority();
     if (g_sys.empty()) hlog("system files: xg_x.dll was not found next to the game's folder or below the folder above it");
     else hlog("system files: %s", narrow(g_sys).c_str());
     audio_mute_start();                                     // the output streams measured (test runs: silent) before the game opens its audio

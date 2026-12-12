@@ -154,7 +154,17 @@ static bool make_placeholder(uint64_t a, uint64_t b) {
 
 // a commit inside a graphics reservation: the 64 KiB-aligned span becomes private memory (reserved), then the asked
 // pages are committed; parts already private are committed as they are
+// (VirtualQuery finds the end of a region by walking its page tables: ~10 ms per GB of committed memory after the
+// address, under a lock the other threads' page faults wait for. The game commits and frees parts of its memory all the
+// time while it streams, so a range inside one private allocation of ours is handled without asking.)
+static bool in_priv(uint64_t a, uint64_t size) {
+    auto it = g_priv.upper_bound(a);
+    if (it == g_priv.begin()) return false;
+    --it;
+    return a >= it->first && a + size <= it->first + it->second;
+}
 static void *gfx_commit(uint64_t a, uint64_t size, DWORD prot) {
+    if (size && in_priv(a, size) && VirtualAlloc((void *)a, size, MEM_COMMIT, prot)) return (void *)a;
     uint64_t lo = a & ~0xffffull, hi = (a + size + 0xffff) & ~0xffffull;
     for (uint64_t p = lo; p < hi;) {
         MEMORY_BASIC_INFORMATION mi;
@@ -307,7 +317,8 @@ static BOOL WINAPI tm_VirtualFree(LPVOID addr, SIZE_T size, DWORD type) {
             // part of it: decommit what is private (mapped pages stay until unmapped)
             uint64_t e = a + (size ? size : 0x10000);
             r = TRUE;
-            for (uint64_t p = a; p < e;) {
+            bool done = in_priv(a, e - a) && VirtualFree((void *)a, e - a, MEM_DECOMMIT);   // (see in_priv)
+            for (uint64_t p = a; p < e && !done;) {
                 MEMORY_BASIC_INFORMATION mi;
                 VirtualQuery((void *)p, &mi, sizeof mi);
                 uint64_t re = (uint64_t)mi.BaseAddress + mi.RegionSize;

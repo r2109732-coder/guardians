@@ -17,11 +17,14 @@ const size_t GAME_SIZE = 107188224;                  // game_Release.exe's SizeO
 typedef int (*game_fmt_t)(char *, size_t, const char *, char *);
 
 bool readable(const void *p, size_t n) {
-    MEMORY_BASIC_INFORMATION m;
+    // a byte of each page through ReadProcessMemory, which fails instead of faulting (VirtualQuery walks the rest of the
+    // region: milliseconds for a pointer into the title's memory, on the game's own thread)
     const char *a = (const char *)p, *end = a + n;
     while (a < end) {
-        if (!VirtualQuery(a, &m, sizeof m) || m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
-        a = (const char *)m.BaseAddress + m.RegionSize;
+        char c;
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), a, &c, 1, &got) || got != 1) return false;
+        a = (const char *)(((uint64_t)a | 0xfff) + 1);
     }
     return true;
 }
