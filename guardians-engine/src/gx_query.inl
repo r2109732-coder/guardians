@@ -102,7 +102,18 @@ static bool oq_on() {
 }
 // mode 3: only the occlusion cache's counts (lights, lens flares) are counted on the GPU; every other query (the
 // instance boxes, the pass-wide count, the predicates) is not issued at all and answers as in mode 0
-static bool oq_gpu(const GxQuery *q) { return OQ.on != 3 || qs_class(q) == 2; }
+// The occlusion cache's tests by kind: the key's first number is view * 9 + kind (game+0x642870), 0 a lens flare, 3 a light.
+static int cache_kind(const GxQuery *q) {
+    uint64_t h = q->home;
+    if (h < QS_CACHE || h >= QS_CACHE + 0x800 * 0x30) return -1;
+    return *(const int32_t *)(h - (h - QS_CACHE) % 0x30 + 0x20) % 9;
+}
+static bool light_tests_on() {                    // GUARDIANS_LIGHT_TESTS=0: lights answer "visible", flares are still counted
+    static int on = -1;
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_LIGHT_TESTS", v, sizeof v) && v[0] == '0'); }
+    return on == 1;
+}
+static bool oq_gpu(const GxQuery *q) { return OQ.on != 3 || (qs_class(q) == 2 && (light_tests_on() || cache_kind(q) != 3)); }
 static bool oq_kind(const GxQuery *q) { return q->desc.Query == D3D11_QUERY_OCCLUSION || q->desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE; }
 static D3D12_QUERY_TYPE oq_type(const GxQuery *q) {
     return q->desc.Query == D3D11_QUERY_OCCLUSION ? D3D12_QUERY_TYPE_OCCLUSION : D3D12_QUERY_TYPE_BINARY_OCCLUSION;
@@ -178,6 +189,8 @@ static void oq_list_closing(DList *l) {
         l->CopyBufferRegion(OQ.rb, 0, OQ.pred, 0, (UINT64)OQ.next * 8);
     }
 }
+static bool light_diag_on();
+static void light_test_read(const GxQuery *q, uint64_t v);
 static void rd_query_begin(GxContext *c, GxQuery *q) {
     if (!q || !oq_kind(q) || !ctx_live(c) || !oq_gpu(q)) return;
     std::lock_guard<std::mutex> lk(G.lock);
@@ -210,8 +223,11 @@ static void rd_query_begin(GxContext *c, GxQuery *q) {
         }
         OQ.active.clear();
     }
-    qt("B %d %s active-others %zu ctx %p", q->oq_slot, q->desc.Query == D3D11_QUERY_OCCLUSION ? "count" : "pred", OQ.active.size(), (void *)c);
+    const uint8_t *ce = q->home >= QS_CACHE && q->home < QS_CACHE + 0x800 * 0x30 ? (const uint8_t *)(q->home - (q->home - QS_CACHE) % 0x30) : NULL;
+    qt("B %d %s active-others %zu ctx %p key %d %d %d", q->oq_slot, q->desc.Query == D3D11_QUERY_OCCLUSION ? "count" : "pred", OQ.active.size(), (void *)c,
+       ce ? *(const int *)(ce + 0x20) : -1, ce ? *(const int *)(ce + 0x24) : -1, ce ? *(const int *)(ce + 0x28) : -1);
     l->BeginQuery(OQ.heap, oq_type(q), (UINT)q->oq_slot);
+    q->oq_drew_not = false;
     q->oq_active = true;
     q->oq_list = G.list_gen;
     OQ.active.push_back(q);
@@ -236,7 +252,7 @@ static void rd_query_end(GxContext *c, GxQuery *q) {
     UINT s = (UINT)q->oq_slot;
     l->EndQuery(OQ.heap, t, s);
     if (!OQ.pending[s]) { OQ.pending[s] = 1; OQ.unresolved.push_back({s, t}); }   // (ended twice in this list: resolved once)
-    q->oq_split = false;
+    q->oq_split = q->oq_drew_not;                 // (a draw inside it was left out: its count says nothing)
     q->oq_issued = true;
     q->oq_fence = G.submitted + 1;                // the open list's submission
     for (size_t i = 0; i < OQ.active.size(); i++) if (OQ.active[i] == q) { OQ.active[i] = OQ.active.back(); OQ.active.pop_back(); break; }
@@ -266,6 +282,7 @@ static HRESULT rd_query_get(GxQuery *q, void *data, UINT size, UINT flags) {
             } else {
                 v = OQ.rb_map[q->oq_slot];
                 OQ.get_ready++;
+                if (light_diag_on()) light_test_read(q, v);
             }
         }
     }
@@ -349,6 +366,59 @@ static bool flare_diag_on() {
 }
 // each flare test's quad as the GPU draws it (flare_quad_note in gx_render.inl: its corners projected on the CPU the way
 // the test's vertex shader does): area in pixels, the part inside the viewport (bounding box), by the test's query object
+// GUARDIANS_LIGHT_DIAG=1 (diagnostic): the lights' occlusion tests (game+0x6b86e0: a 60-vertex sphere, 1.06 x the light's
+// radius, drawn against the depth buffer; a light whose test counted 0 is not drawn). light_test_note (gx_render.inl)
+// projects the sphere on the CPU the way the test's vertex shader does; light_test_read compares the GPU's count with it
+// when the game reads the result.
+struct LightTest { float pos[3], r, x0, y0, x1, y1, znear, zfar, vpw, vph; int behind; uint64_t frame, draw; };
+static std::unordered_map<const void *, LightTest> g_lt;
+static bool light_diag_on() {
+    static int on = -1;
+    if (on < 0) { char v[8]; on = env_get("GUARDIANS_LIGHT_DIAG", v, sizeof v) && v[0] == '1' ? 1 : 0; }
+    return on == 1;
+}
+static void light_test_read(const GxQuery *q, uint64_t v) {   // (G.lock held)
+    auto it = g_lt.find(q);
+    if (it == g_lt.end()) return;
+    const LightTest &t = it->second;
+    static uint64_t n, zero, zero_big;
+    static double told;
+    static int lines;
+    n++;
+    float on = std::max(0.f, std::min(t.x1, t.vpw) - std::max(t.x0, 0.f)) * std::max(0.f, std::min(t.y1, t.vph) - std::max(t.y0, 0.f));
+    if (!v) { zero++; if (on > 20000 || t.behind) zero_big++; }
+    if (((!v && (on > 20000 || t.behind)) || (lines & 7) == 7) && lines < 1200) {
+        lines++;
+        hlog("own: light test: light %.2f %.2f %.2f r %.2f: counted %llu; sphere on screen %.0f,%.0f..%.0f,%.0f (%.0f px), depth %.6f..%.6f, %d corners behind the camera; "
+             "drawn in frame %llu, read in %llu", t.pos[0], t.pos[1], t.pos[2], t.r, (unsigned long long)v, t.x0, t.y0, t.x1, t.y1, on, t.zfar, t.znear, t.behind,
+             (unsigned long long)t.frame, (unsigned long long)G.frames);
+    }
+    {   // each light's results in a row: the ones that keep changing between 0 and a count while their sphere hardly moves
+        struct Hist { std::vector<uint32_t> v; LightTest first; double t0; int flips; bool last; uint64_t f_last; std::string txt; };
+        static std::unordered_map<int32_t, Hist> hist;
+        uint64_t h = q->home;
+        int32_t id = h >= QS_CACHE ? *(const int32_t *)(h - (h - QS_CACHE) % 0x30 + 0x28) : 0;
+        Hist &x = hist[id];
+        if (x.v.empty()) { x.first = t; x.t0 = now_s(); x.flips = 0; x.txt.clear(); }
+        else if (x.last != (v != 0)) x.flips++;
+        x.last = v != 0;
+        char b[48];
+        snprintf(b, sizeof b, " %llu:%llu", (unsigned long long)(t.frame - x.first.frame), (unsigned long long)v);
+        if (x.txt.size() < 700) x.txt += b;
+        x.v.push_back((uint32_t)v);
+        if (now_s() - x.t0 > 0.5) {
+            static int hl;
+            if (x.flips >= 5 && hl++ < 400)
+                hlog("own: light %d (%.2f %.2f %.2f r %.2f, first test draw %llu) flips %d times in %zu tests; sphere then %.0f,%.0f..%.0f,%.0f depth %.6f..%.6f, now %.0f,%.0f..%.0f,%.0f "
+                     "depth %.6f..%.6f; frame:count%s", id, t.pos[0], t.pos[1], t.pos[2], t.r, (unsigned long long)x.first.draw, x.flips, x.v.size(), x.first.x0, x.first.y0, x.first.x1, x.first.y1, x.first.zfar, x.first.znear,
+                     t.x0, t.y0, t.x1, t.y1, t.zfar, t.znear, x.txt.c_str());
+            x.v.clear();
+        }
+    }
+    if (now_s() - told > 5) { told = now_s(); hlog("own: light tests read: %llu, counted 0: %llu, of those large on screen: %llu", (unsigned long long)n,
+                                                   (unsigned long long)zero, (unsigned long long)zero_big); }
+    g_lt.erase(it);
+}
 struct FlareQuad { float area, onscreen; uint64_t frame; };
 static std::mutex g_fq_lock;
 static std::unordered_map<const void *, FlareQuad> g_fq;

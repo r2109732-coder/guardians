@@ -100,18 +100,6 @@ bool is_code(const void *p) {
     if (!p || !VirtualQuery(p, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return false;
     return (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
 }
-bool readable(const void *p, size_t n) {
-    MEMORY_BASIC_INFORMATION mbi;
-    const uint8_t *a = (const uint8_t *)p;
-    while (n) {
-        if (!VirtualQuery(a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
-            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(mbi.Protect & 0xee)) return false;
-        size_t room = (const uint8_t *)mbi.BaseAddress + mbi.RegionSize - a;
-        if (room >= n) return true;
-        a += room; n -= room;
-    }
-    return true;
-}
 // "game+0x1234" / "Guardians.exe+0x1234" / absolute
 void where(uint64_t a, char *out, size_t cap) {
     if (a >= g_game_lo && a < g_game_hi) { snprintf(out, cap, "game+0x%llx", (unsigned long long)(a - g_game_lo)); return; }

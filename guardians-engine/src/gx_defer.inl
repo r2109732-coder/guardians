@@ -16,6 +16,8 @@ struct Cmd {
 // the draw, put into the immediate context's +0x170 when replayed (the black title: bundles drew as strips).
 static bool is_draw_slot(unsigned s) { return s == 14 || s == 15 || s == 22 || s == 23 || s == 39 || s == 40 || s == 41 || (s >= 235 && s <= 238); }
 struct CmdStream {
+    std::vector<GxObj *> held;           // the objects its calls bind, held from its first run as a bundle (hold_list)
+    bool holds = false;
     std::vector<Cmd> cmds;
     std::vector<uint8_t> blob;
     // Map(WRITE_DISCARD / NO_OVERWRITE) on a deferred context: the bytes the list writes, in blocks of their own (the
@@ -300,6 +302,17 @@ static void bundle_undo(std::vector<BindUndo> &log, size_t from) {
     }
     log.resize(from);
 }
+// D3D11 command lists hold the objects they use. The recorded calls here only name them; a list that runs once does so
+// within a frame or two of its recording (released objects wait longer than that: gx.cpp obj_die), but a bundle runs for
+// as long as the game keeps it: on its first run (or any list's second) every object it binds is collected and held
+// until the list goes.
+static void hold_list(CmdStream *s, std::vector<GxObj *> &seen) {
+    std::sort(seen.begin(), seen.end());
+    seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
+    for (GxObj *o : seen) if (is_ours(o)) { obj_addref(o); s->held.push_back(o); }
+    s->held.shrink_to_fit();
+    s->holds = true;
+}
 // ExecuteCommandList(list, restore) on the immediate context: replayed on its state (bundles inherit it); with
 // restore set, the bindings it had are put back afterwards (bundles: always, see bundle_undo).
 static void STDMETHODCALLTYPE ctx_execute_command_list(GxContext *c, GxCmdList *l, BOOL restore) {
@@ -355,7 +368,17 @@ static void STDMETHODCALLTYPE ctx_execute_command_list(GxContext *c, GxCmdList *
     }
     depth++;
     g_list_depth = depth;
-    replay(c, (const CmdStream *)l->stream, depth, (l->flags & DEFERRED_BUNDLE) != 0);
+    CmdStream *str = (CmdStream *)l->stream;
+    std::vector<GxObj *> *outer_hold = g_hold;
+    const GxCmdList *outer_list = g_list_now;
+    std::vector<GxObj *> seen;
+    bool hold = !c->deferred && !str->holds && ((l->flags & DEFERRED_BUNDLE) || l->runs > 1);
+    g_hold = hold ? &seen : NULL;
+    g_list_now = l;
+    replay(c, str, depth, (l->flags & DEFERRED_BUNDLE) != 0);
+    g_hold = outer_hold;
+    g_list_now = outer_list;
+    if (hold) hold_list(str, seen);
     depth--;
     g_list_depth = depth;
     if (undo) {
@@ -522,6 +545,7 @@ static void def_vt_init() {
 static void cmdstream_free(void *p) {
     CmdStream *s = (CmdStream *)p;
     for (const Cmd &c : s->cmds) if (c.slot == SLOT_REC_WRITE) obj_release((GxObj *)c.a[0]);
+    for (GxObj *o : s->held) obj_release(o);
     delete s;
 }
 static void *const *g_vt_def_ptr() { return g_vt_def; }

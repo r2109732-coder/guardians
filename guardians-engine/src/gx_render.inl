@@ -80,6 +80,11 @@ struct GpuRes {
     ID3D12Resource *twin = nullptr;
     D3D12_RESOURCE_STATES twin_state = D3D12_RESOURCE_STATE_COMMON;
     ID3D12Heap *own_heap = nullptr;            // a shared draw-argument buffer: the heap over its memory (own_shared_buffer)
+    // A buffer the game placed in one of its 1 MiB rings and only reads on the GPU (ring_read): copied out of the ring by
+    // the GPU, once per command list that reads it (ring_gen), ring_have bytes of it
+    bool in_ring = false;
+    uint32_t ring_gen = 0;
+    uint64_t ring_have = 0;
     uint64_t pool_key = 0;                     // its D3D12 resource's description (0: not from / for the pool)
     // Constants the GPU wrote, bound at 4-byte offsets (shift_cbv): 64 copies of the buffer, each 4 bytes further on,
     // so every offset has one where it falls on a 256-byte boundary; made again after the GPU writes it (wepoch)
@@ -738,8 +743,8 @@ static UINT res_bind(const GxResource *r) {
 // both the CPU and the GPU write: the 1 MiB rings the game puts constants in (CPU) and compute output in (GPU). With a
 // GPU copy of their own, either side's writes were lost: syncing whole pages up put stale CPU bytes over the GPU's
 // output (the device was lost), not syncing left the UI projection, copied out of a ring, at 0.
-struct TitleHeap { ID3D12Heap *h; uint64_t base, size; };
-static std::unordered_map<uint64_t, TitleHeap> g_title_heaps;
+struct TitleHeap { ID3D12Heap *h; uint64_t base, size; ID3D12Resource *whole; };   // whole: a buffer over all of it (title_ring_at)
+static std::map<uint64_t, TitleHeap> g_title_heaps;
 static int g_share_mode = -1;                    // GUARDIANS_SHARE=0 turns it off
 static ID3D12Resource *title_buffer(GxResource *r, D3D12_RESOURCE_DESC d) {
     if (g_share_mode < 0) {
@@ -764,7 +769,7 @@ static ID3D12Resource *title_buffer(GxResource *r, D3D12_RESOURCE_DESC d) {
         hlog("own: title memory at %llx: allocation %llx, region %llx+%llx (state %lx, protect %lx, type %lx); heap over it: hr=0x%08lx, %llu bytes",
              (unsigned long long)r->addr, (unsigned long long)base, (unsigned long long)(uint64_t)mi.BaseAddress, (unsigned long long)mi.RegionSize,
              (unsigned long)mi.State, (unsigned long)mi.Protect, (unsigned long)mi.Type, (unsigned long)hr, (unsigned long long)size);
-        it = g_title_heaps.emplace(base, TitleHeap{h, base, size}).first;
+        it = g_title_heaps.emplace(base, TitleHeap{h, base, size, NULL}).first;
     }
     TitleHeap &th = it->second;
     if (!th.h || r->addr - base + d.Width > th.size) return NULL;
@@ -776,6 +781,57 @@ static ID3D12Resource *title_buffer(GxResource *r, D3D12_RESOURCE_DESC d) {
         hlog("own: buffer %p at %llx (%u B, bind 0x%x) placed over the title's memory: hr=0x%08lx", (void *)r, (unsigned long long)r->addr,
              r->bd.ByteWidth, r->bd.BindFlags, (unsigned long)hr);
     return SUCCEEDED(hr) ? res : NULL;
+}
+// The game's own address range for title memory (guardians-host title_memory.cpp): everything in it is the game's. What
+// lies outside it - the 1 MiB rings among it - can have the graphics driver's uncached memory right behind it.
+static bool in_title_range(uint64_t a) { return a >= 0x100000000ull && a < 0x1000000000ull; }
+// how many of the n bytes at p belong to the allocation p is in. A buffer may be declared longer than the memory it is
+// placed over (the light lists: 1146880 bytes at wherever the ring is); what came after the ring was copied with it,
+// and where that was the driver's uncached memory each 8 bytes took 130-10000 ns: 10-40 ms a frame (2026-12-12).
+static uint64_t own_extent(const uint8_t *p, uint64_t n) {
+    if (in_title_range((uint64_t)p)) return n;
+    MEMORY_BASIC_INFORMATION mi;
+    if (!VirtualQuery(p, &mi, sizeof mi)) return n;
+    const void *base = mi.AllocationBase;
+    const uint8_t *e = (const uint8_t *)mi.BaseAddress + mi.RegionSize;
+    while (e < p + n && VirtualQuery(e, &mi, sizeof mi) && mi.AllocationBase == base && mi.State != MEM_FREE) e = (const uint8_t *)mi.BaseAddress + mi.RegionSize;
+    return e >= p + n ? n : (uint64_t)(e - p);
+}
+// The ring (a 1 MiB allocation of the game's outside the title range) that address a is in, with a D3D12 buffer over all
+// of it. NULL: not a ring, or sharing is off.
+static TitleHeap *title_ring_at(uint64_t a, uint64_t *off) {
+    static int on = -1;                           // GUARDIANS_RING_READ=0 (test): such buffers are copied by the CPU, as before
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_RING_READ", v, sizeof v) && v[0] == '0'); }
+    if (!on || in_title_range(a)) return NULL;
+    auto it = g_title_heaps.upper_bound(a);
+    if (it != g_title_heaps.begin()) --it;
+    if (it == g_title_heaps.end() || a < it->first || a >= it->first + std::max<uint64_t>(it->second.size, 0x10000)) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((const void *)a, &mi, sizeof mi) || mi.State != MEM_COMMIT || mi.Type != MEM_PRIVATE || mi.Protect != PAGE_READWRITE) return NULL;
+        uint64_t base = (uint64_t)mi.AllocationBase;
+        if (!VirtualQuery((const void *)base, &mi, sizeof mi) || mi.RegionSize != 0x100000 || mi.State != MEM_COMMIT) return NULL;
+        ID3D12Device3 *d3 = NULL;
+        ID3D12Heap *h = NULL;
+        if (SUCCEEDED(G.d3d->QueryInterface(__uuidof(ID3D12Device3), (void **)&d3))) {
+            if (FAILED(d3->OpenExistingHeapFromAddress((const void *)base, __uuidof(ID3D12Heap), (void **)&h))) h = NULL;
+            d3->Release();
+        }
+        it = g_title_heaps.emplace(base, TitleHeap{h, base, h ? h->GetDesc().SizeInBytes : 0, NULL}).first;
+    }
+    TitleHeap &th = it->second;
+    if (!th.h || a >= th.base + th.size) return NULL;
+    if (!th.whole) {
+        D3D12_RESOURCE_DESC d = {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = th.size; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+        HRESULT hr = G.d3d->CreatePlacedResource(th.h, 0, &d, D3D12_RESOURCE_STATE_COMMON, NULL, __uuidof(ID3D12Resource), (void **)&th.whole);
+        if (FAILED(hr)) { hlog("own: no buffer over the ring at %llx: hr=0x%08lx", (unsigned long long)th.base, (unsigned long)hr); th.whole = NULL; return NULL; }
+        static int lg;
+        if (lg++ < 4) hlog("own: buffers the game places in the ring at %llx are read from it by the GPU", (unsigned long long)th.base);
+    }
+    *off = a - th.base;
+    return &th;
 }
 // A draw-argument buffer's own memory (GxResource::own_shared, gx.cpp dev_create_buffer) as a D3D12 buffer: a heap
 // over the VirtualAlloc'd block and the buffer placed at its start. The CPU and the GPU then use the same bytes.
@@ -1100,33 +1156,55 @@ static uint64_t bytes_hash_avx2(const uint8_t *p, size_t n);
 // exception handler unwinds them back into their caller.
 static const uint64_t HASH_FAULT = 0x5afef001deadbeefull;
 static bool safe_copy(uint8_t *dst, const uint8_t *src, size_t n);
+// readable(p, n): one byte of each page read, a fault caught the same way. It used to ask VirtualQuery, which answers
+// with the size of the whole region and walks its page tables to find it: the title's memory is one region of several
+// GB, and one call took 10-25 ms per GB left in it, under a lock the other threads' page faults wait for (one whole-
+// buffer upload a frame cost 34 ms, the texture watch asked for every mip; 2026-12-12).
+// (noipa: these functions return false only through the exception handler; seeing only "return true", the compiler
+// dropped the callers' checks)
+__attribute__((noipa)) static bool probe_pages(const volatile uint8_t *p, const volatile uint8_t *end) {
+    for (; p < end; p = (const volatile uint8_t *)(((uintptr_t)p | 4095) + 1)) (void)*p;
+    return true;
+}
+static volatile int64_t g_probe_faults;           // pages asked about that could not be read
 static volatile int32_t g_read_faults;
 static LONG CALLBACK title_read_fault(EXCEPTION_POINTERS *e) {
-    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->ExceptionCode != STATUS_GUARD_PAGE_VIOLATION &&
+        e->ExceptionRecord->ExceptionCode != EXCEPTION_IN_PAGE_ERROR) return EXCEPTION_CONTINUE_SEARCH;
     DWORD64 rip = e->ContextRecord->Rip, base = 0;
     PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(rip, &base, NULL);
     if (!fn) return EXCEPTION_CONTINUE_SEARCH;
     DWORD64 start = base + fn->BeginAddress;
     bool hash = start == (DWORD64)(void *)&bytes_hash || start == (DWORD64)(void *)&bytes_hash_avx2, copy = start == (DWORD64)(void *)&safe_copy;
-    if (!hash && !copy) return EXCEPTION_CONTINUE_SEARCH;
+    bool probe = start == (DWORD64)(void *)&probe_pages;
+    if (!hash && !copy && !probe) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT c = *e->ContextRecord;
     void *hd = NULL;
     DWORD64 est = 0;
     RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, rip, fn, &c, &hd, &est, NULL);
     c.Rax = hash ? HASH_FAULT : 0;
     *e->ContextRecord = c;
+    if (probe) { __atomic_add_fetch(&g_probe_faults, 1, __ATOMIC_RELAXED); return EXCEPTION_CONTINUE_EXECUTION; }
     int32_t k = __atomic_add_fetch(&g_read_faults, 1, __ATOMIC_RELAXED);
     if (k <= 8 || (k & (k - 1)) == 0)
         hlog("own: reading the title's memory at %llx faulted (%s; %d so far): the memory is gone or ends early - left as it was",
              (unsigned long long)e->ExceptionRecord->ExceptionInformation[1], hash ? "hash" : "copy", (int)k);
     return EXCEPTION_CONTINUE_EXECUTION;
 }
+static BOOL CALLBACK title_read_guard_once(PINIT_ONCE, PVOID, PVOID *) { AddVectoredExceptionHandler(1, title_read_fault); return TRUE; }
 static void title_read_guard() {
-    static bool on;
-    if (!on) { on = true; AddVectoredExceptionHandler(1, title_read_fault); }
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, title_read_guard_once, NULL, NULL);
+}
+bool readable(const void *p, size_t n) {
+    uintptr_t a = (uintptr_t)p;
+    if (!n) return true;
+    if (a < 0x10000 || a > 0x7ffffffeffffull || n > 0x7ffffffeffffull - a) return false;
+    title_read_guard();
+    return probe_pages((const volatile uint8_t *)p, (const volatile uint8_t *)p + n);
 }
 // a copy from the title's memory that returns false instead of faulting (loads the compiler keeps as loads)
-__attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
+__attribute__((noipa, optimize("no-tree-loop-distribute-patterns")))
 static bool safe_copy(uint8_t *dst, const uint8_t *src, size_t n) {
     size_t i = 0;
     for (; i + 8 <= n; i += 8) { uint64_t v = *(const volatile uint64_t *)(src + i); memcpy(dst + i, &v, 8); }
@@ -1143,6 +1221,30 @@ static void late_note(const void *r, uint64_t off, uint64_t len) { if (late_on()
 #include "gx_untile.inl"
 #include "gx_texwatch.inl"
 static uint64_t readable_prefix(const uint8_t *p, uint64_t n);
+static uint64_t g_up_need;                        // how many bytes of a buffer its reader's view covers (0: all)
+static uint64_t g_ring_reads;                    // copies the GPU made out of the rings (ring_read)
+// A buffer placed in one of the game's rings, read on the GPU only (the light lists of the tiled lighting, 224 bytes a
+// light): the GPU copies what the view covers out of the ring when the list gets there. On the console the GPU reads
+// the ring itself then; a copy taken by the CPU while the list is recorded misses what the game's other threads still
+// write before the list runs, and cost 10-40 ms a frame (own_extent). Once per command list. false: not such a buffer.
+static bool ring_read(DList *l, GxResource *r, GpuRes *g) {
+    if (r->dim != 1 || !r->addr || (r->bd.BindFlags & D3D11_BIND_UNORDERED_ACCESS) || g->gpu_written || !g->r) return false;
+    uint64_t need = g_up_need ? std::min<uint64_t>(g_up_need, r->bd.ByteWidth) : r->bd.ByteWidth;
+    if (g->in_ring && g->ring_gen == G.list_gen && g->ring_have >= need) return true;
+    uint64_t off = 0;
+    TitleHeap *th = title_ring_at(r->addr, &off);
+    if (!th) { g->in_ring = false; return false; }
+    D3D12_RESOURCE_BARRIER b = {};                // after what compute wrote into the rings in this list
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    l->ResourceBarrier(1, &b);
+    res_barrier(l, g, D3D12_RESOURCE_STATE_COPY_DEST);
+    uint64_t n = std::min(need, th->size - off);
+    l->CopyBufferRegion(g->r, 0, th->whole, off, n);
+    gp_copy(n);
+    g_ring_reads++;
+    g->in_ring = true; g->ring_gen = G.list_gen; g->ring_have = need;
+    return true;
+}
 static void res_upload(DList *l, GxResource *r);
 static inline void res_upload_q(DList *l, GxResource *r) {
     GpuRes *g = r->g;
@@ -1193,17 +1295,22 @@ static void res_upload(DList *l, GxResource *r) {
     // at again at their next use (res_mark_dirty cleared their check marks) and only the changed ones go up - copying
     // the whole buffer again was ~3.5 MB a frame for three buffers the game maps every frame.
     if (g->buffer && !g->page_hash.empty()) { g->dirty = false; return; }
+    if (g->buffer && ring_read(l, r, g)) { g->dirty = false; return; }
     uint64_t pt_up = prof_begin();
     if (g->buffer) {
         uint64_t n = r->bd.ByteWidth;
         g_up_bytes[0] += n;
+        double ts0 = prof_on() ? now_s() : 0, ts1 = 0, ts2 = 0, ts3 = 0;
         uint64_t off = ring_alloc(n, 256);
+        if (ts0) ts1 = now_s();
         uint64_t ok = n;                                  // how much of the buffer's memory is readable
-        if (r->addr && !readable(src, n)) {
+        uint64_t mine = r->addr ? own_extent(src, n) : n;   // (not what lies after the game's memory)
+        bool can = !r->addr || (mine == n && readable(src, n));
+        if (ts0) ts2 = now_s();
+        if (!can) {
             // a buffer placed over memory that does not reach its end (the title's allocation is shorter than the
             // buffer): the readable part, zeros after it
-            ok = 0;
-            ok = readable_prefix(src, n);
+            ok = readable_prefix(src, mine);
             memcpy(G.ring_cpu + off, src, ok);
             memset(G.ring_cpu + off + ok, 0, n - ok);
             static volatile int32_t lg;
@@ -1213,6 +1320,7 @@ static void res_upload(DList *l, GxResource *r) {
         } else if (!safe_copy(G.ring_cpu + off, src, n)) {
             memset(G.ring_cpu + off, 0, n);
         }
+        if (ts0) ts3 = now_s();
         late_note(r, off, n);
         size_t pages = (n + 4095) / 4096;
         g->page_hash.resize(pages);
@@ -1227,6 +1335,14 @@ static void res_upload(DList *l, GxResource *r) {
         l->CopyBufferRegion(g->r, 0, G.ring, off, n);
         gp_copy(n);
         g_ncp[3]++;
+        if (ts0) {                                // (GUARDIANS_PROF) the slow ones, step by step
+            double te = now_s();
+            static int told;
+            if (te - ts0 > 0.001 && now_s() > 60 && told++ < 60)
+                hlog("own: prof slow buffer upload: %p at %llx, %llu B (usage %u bind %#x cpu %#x misc %#x, made %.1f s before): room %.2f ms, check %.2f, copy %.2f, hash and record %.2f ms", (void *)r,
+                     (unsigned long long)r->addr, (unsigned long long)n, r->bd.Usage, r->bd.BindFlags, r->bd.CPUAccessFlags, r->bd.MiscFlags, te - r->made_t,
+                     (ts1 - ts0) * 1e3, (ts2 - ts1) * 1e3, (ts3 - ts2) * 1e3, (te - ts3) * 1e3);
+        }
         prof_end(PB_UPLOAD_BUF, pt_up);
     } else {
         D3D12_RESOURCE_DESC d = g->r->GetDesc();
@@ -1307,6 +1423,14 @@ static void res_gpu_free(GxResource *r) {
     delete r->g;
     r->g = NULL;
 }
+static uint64_t frames_now() { return G.frames; }
+static void alias_forget(GxResource *r) {
+    if (!r->g || !r->addr) return;
+    std::lock_guard<std::mutex> lk(G.lock);
+    if (!r->g || !r->g->alias_addr || r->g->refs > 1) return;       // (an alias still uses it)
+    auto it = g_alias.find(r->g->alias_addr);
+    if (it != g_alias.end() && it->second == r->g) g_alias.erase(it);
+}
 static void res_mark_dirty(GxResource *r) {
     r->version++;
     if (!r->g) return;
@@ -1359,22 +1483,17 @@ __attribute__((noinline)) static uint64_t bytes_hash(const uint8_t *p, size_t n)
 // how much of [p, p + n) is readable from its start: region by region (VirtualQuery once per region; once per page
 // was ~2.5 ms for each new 1 MiB buffer over memory the title had only partly committed - two a frame)
 static uint64_t readable_prefix(const uint8_t *p, uint64_t n) {
-    uint64_t ok = 0;
-    while (ok < n) {
-        MEMORY_BASIC_INFORMATION mi;
-        if (!VirtualQuery(p + ok, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(mi.Protect & 0xee)) break;
-        ok = (uint64_t)((const uint8_t *)mi.BaseAddress + mi.RegionSize - p);
-    }
+    uint64_t ok = 0;                              // page by page (no VirtualQuery: see readable)
+    while (ok < n && readable(p + ok, 1)) ok = (((uint64_t)(p + ok) | 4095) + 1) - (uint64_t)p;
     return ok < n ? ok : n;
 }
 static uint64_t res_cpu_len(GpuRes *g, const uint8_t *src, uint64_t total) {
     if (g->cpu_len_frame != UINT64_MAX && G.frames - g->cpu_len_frame < 120 && g->cpu_len_src == src &&
         g->cpu_len_faults == __atomic_load_n(&g_read_faults, __ATOMIC_RELAXED)) return g->cpu_len;
     g->cpu_len_faults = __atomic_load_n(&g_read_faults, __ATOMIC_RELAXED);
-    uint64_t ok = total;
-    if (total && (!readable(src, 1) || !readable(src + total - 1, 1))) {
-        ok = 0;
-        ok = readable_prefix(src, total);
+    uint64_t ok = total, mine = own_extent(src, total);
+    if (total && (mine != total || !readable(src, 1) || !readable(src + total - 1, 1))) {
+        ok = readable_prefix(src, mine);
         static volatile int32_t lg;
         if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 8)
             hlog("own: buffer memory at %p ends after %llu of its %llu B: the rest is left as it is", (const void *)src, (unsigned long long)ok,
@@ -1387,6 +1506,7 @@ static void res_sync_buffer(DList *l, GxResource *r, uint64_t off, uint64_t n, b
     PROF(PB_SYNC);
     GpuRes *g = r->g;
     if (!g || !g->buffer || !g->r || !n || g->shared) return;
+    if (g->in_ring && ring_read(l, r, g)) return;
     const uint8_t *src = res_cpu(r);
     uint64_t total = r->addr ? res_cpu_len(g, src, r->bd.ByteWidth) : r->bd.ByteWidth;
     if (!total) return;
@@ -1765,7 +1885,19 @@ static bool is_ours(const void *p) {
 // so gx_defer.inl can put them back afterwards (bundle_undo)
 struct BindUndo { GxObj **field; GxObj *was; };
 static thread_local std::vector<BindUndo> *g_bind_undo;
+// the list whose objects are being collected on this run (gx_defer.inl: hold_list), and the list running now (for the log)
+static std::vector<GxObj *> *g_hold;
+static const GxCmdList *g_list_now;
+static void late_use(GxObj *v) {
+    int64_t n = __atomic_add_fetch(&g_late_uses, 1, __ATOMIC_RELAXED);
+    if (n > 24) return;
+    const GxCmdList *l = g_list_now;
+    hlog("own: an object the game had released was bound again (%p, class %u, references %lld): %s, flags %x, finished %llu frames ago, run %llu times", (void *)v,
+         (unsigned)v->cls, (long long)v->refs, l ? "by a command list" : "by the game itself", l ? l->flags : 0u,
+         l ? (unsigned long long)(frames_now() - l->finished_frame) : 0ull, l ? (unsigned long long)l->runs : 0ull);
+}
 template <class T> static void set_ref(T *&slot, T *v) {
+    if (g_hold && v) g_hold->push_back((GxObj *)v);
     if (slot == v) return;
     if (!is_ours(v)) {
         static volatile int32_t n;
@@ -1776,7 +1908,7 @@ template <class T> static void set_ref(T *&slot, T *v) {
         }
         return;
     }
-    if (v) obj_addref(v);
+    if (v) { if (v->dying) late_use(v); obj_addref(v); }
     T *old = slot;
     slot = v;
     if (g_bind_undo) g_bind_undo->push_back({(GxObj **)&slot, old});   // its reference goes with the log entry
@@ -2567,8 +2699,14 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
             continue;
         }
         if (v && view_cpu(v, &src)) {
+            if (v->res->dim == 1 && v->res->addr && v->res->bd.StructureByteStride) {
+                const D3D11_SHADER_RESOURCE_VIEW_DESC *sd = (const D3D11_SHADER_RESOURCE_VIEW_DESC *)v->desc;
+                if (sd->ViewDimension == D3D11_SRV_DIMENSION_BUFFER && sd->Buffer.NumElements)
+                    g_up_need = ((uint64_t)sd->Buffer.FirstElement + sd->Buffer.NumElements) * v->res->bd.StructureByteStride;
+            }
             res_upload_q(l, v->res);
             if (v->res->dim == 1) res_sync_buffer(l, v->res, 0, v->res->bd.ByteWidth);
+            g_up_need = 0;
             D3D12_RESOURCE_STATES want = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if (v->res->g == g_cur_dsv) want |= D3D12_RESOURCE_STATE_DEPTH_READ;   // sampled while bound for depth
             res_barrier(l, v->res->g, want);
@@ -2964,13 +3102,95 @@ static void flare_quad_note(RState *rs, DrawKind k, UINT a, UINT b) {
     std::lock_guard<std::mutex> g(g_fq_lock);
     g_fq[OQ.active[0]] = FlareQuad{area, on, G.frames};
 }
+static void light_test_note(RState *rs, DrawKind k, UINT a, UINT b) {   // (GUARDIANS_LIGHT_DIAG, gx_query.inl)
+    if (!light_diag_on() || k != DK_DRAW || a != 60) return;
+    const StageState &st = rs->st[ST_VS];
+    if (!st.shader || (uint32_t)st.shader->hash != 0x04375bc1u || OQ.active.size() != 1) return;
+    GxResource *c4 = st.cb[4], *c8 = st.cb[8], *c9 = st.cb[9], *vb = rs->vb[0];
+    static int told;
+    if (!c4 || !c8 || !c9 || !vb || !rs->layout || rs->layout->elems.empty() || !rs->vb_stride[0]) {
+        if (told++ < 4) hlog("own: light test draw with something unbound: cb4 %p cb8 %p cb9 %p vb %p stride %u", (void *)c4, (void *)c8, (void *)c9, (void *)vb, rs->vb_stride[0]);
+        return;
+    }
+    const D3D11_INPUT_ELEMENT_DESC &el = rs->layout->elems[0];
+    uint64_t vo = (uint64_t)rs->vb_off[0] + (uint64_t)b * rs->vb_stride[0] + el.AlignedByteOffset, vn = 59ull * rs->vb_stride[0] + (el.Format == DXGI_FORMAT_R16G16B16A16_SNORM ? 8 : 12);
+    static int bad;
+    if (st.cb_off[9] + 64 > c9->bd.ByteWidth || st.cb_off[8] + 23 * 16 > c8->bd.ByteWidth || vo + vn > vb->bd.ByteWidth) {
+        if (bad++ < 6) hlog("own: light test draw past a buffer's end: cb9 +%u of %u, cb8 +%u of %u, vb +%llu + %llu of %u (stride %u, offset %u, start %u, element +%u fmt %u)", st.cb_off[9],
+                            c9->bd.ByteWidth, st.cb_off[8], c8->bd.ByteWidth, (unsigned long long)vo, (unsigned long long)vn, vb->bd.ByteWidth, rs->vb_stride[0], rs->vb_off[0], b,
+                            el.AlignedByteOffset, (unsigned)el.Format);
+        return;
+    }
+    const float *C9 = (const float *)(res_cpu(c9) + st.cb_off[9]), *C8 = (const float *)(res_cpu(c8) + st.cb_off[8]);
+    int32_t base = ((const int32_t *)C9)[12] * 3;
+    if (base < 0 || st.cb_off[4] + (uint64_t)(base + 3) * 16 > c4->bd.ByteWidth) {
+        if (bad++ < 6) hlog("own: light test draw with a bad instance: cb9[3].x / 3 = %d (cb9 +%u of %u: %g %g %g %g), cb4 +%u of %u", base / 3, st.cb_off[9], c9->bd.ByteWidth, C9[0], C9[1], C9[2],
+                            C9[12], st.cb_off[4], c4->bd.ByteWidth);
+        return;
+    }
+    const float *C4 = (const float *)(res_cpu(c4) + st.cb_off[4]) + base * 4;
+    LightTest t = {{C4[3], C4[7], C4[11]}, 0, 1e9f, 1e9f, -1e9f, -1e9f, -1e9f, 1e9f, rs->vp[0].Width, rs->vp[0].Height, 0, G.frames, G.draws};
+    for (int i = 0; i < 60; i++) {
+        const uint8_t *vp = res_cpu(vb) + vo + (uint64_t)i * rs->vb_stride[0];
+        float v[3];
+        if (el.Format == DXGI_FORMAT_R16G16B16A16_SNORM) for (int j = 0; j < 3; j++) v[j] = std::max(-1.f, ((const int16_t *)vp)[j] / 32767.f);
+        else memcpy(v, vp, 12);
+        float m[3] = {v[0] * C9[0] + C9[4], v[1] * C9[1] + C9[5], v[2] * C9[2] + C9[6]}, w[3], cl[4], rr = 0;
+        for (int j = 0; j < 3; j++) { float o = m[0] * C4[j * 4] + m[1] * C4[j * 4 + 1] + m[2] * C4[j * 4 + 2]; rr += o * o; w[j] = o + C4[j * 4 + 3] - C8[7 * 4 + j]; }
+        t.r = std::max(t.r, sqrtf(rr));
+        for (int r = 0; r < 4; r++) cl[r] = w[0] * C8[(19 + r) * 4] + w[1] * C8[(19 + r) * 4 + 1] + w[2] * C8[(19 + r) * 4 + 2] + C8[(19 + r) * 4 + 3];
+        if (!(cl[3] > 1e-6f)) { t.behind++; continue; }
+        float x = (cl[0] / cl[3] * 0.5f + 0.5f) * t.vpw, y = (0.5f - cl[1] / cl[3] * 0.5f) * t.vph, z = cl[2] / cl[3];
+        t.x0 = std::min(t.x0, x); t.x1 = std::max(t.x1, x); t.y0 = std::min(t.y0, y); t.y1 = std::max(t.y1, y);
+        t.znear = std::max(t.znear, z); t.zfar = std::min(t.zfar, z);
+    }
+    if (told < 8) {
+        told++;
+        const int16_t *q = (const int16_t *)(res_cpu(vb) + vo);
+        hlog("own: light test draw: first corners %d %d %d / %d %d %d / %d %d %d; projected %.0f,%.0f..%.0f,%.0f depth %.6f..%.6f behind %d", q[0], q[1], q[2], q[4], q[5], q[6], q[8], q[9], q[10],
+             t.x0, t.y0, t.x1, t.y1, t.zfar, t.znear, t.behind);
+        hlog("own: light test draw: stride %u offset %u start %u, element fmt %u +%u; cb9 %.3f %.3f %.3f / %.3f %.3f %.3f; cb4 rows %.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f",
+             rs->vb_stride[0], rs->vb_off[0], b, (unsigned)el.Format, el.AlignedByteOffset, C9[0], C9[1], C9[2], C9[4], C9[5], C9[6], C4[0], C4[1], C4[2], C4[3], C4[4], C4[5],
+             C4[6], C4[7], C4[8], C4[9], C4[10], C4[11]);
+    }
+    g_lt[OQ.active[0]] = t;
+}
+// A draw the engine leaves out, counted by the line that did ("own: draws left out", every 10 s). An occlusion test
+// around it would count 0 - "hidden" - for something that was never drawn: it answers "visible" instead.
+static struct { int line; uint64_t n, in_query; uint32_t vs, ps, count; } g_drop[16];
+static void draw_dropped(int line, const RState *rs, UINT count) {
+    uint32_t vs = rs->st[ST_VS].shader ? (uint32_t)rs->st[ST_VS].shader->hash : 0, ps = rs->st[ST_PS].shader ? (uint32_t)rs->st[ST_PS].shader->hash : 0;
+    qt("X dropped at line %d: VS %08x PS %08x a %u in-queries %zu", line, vs, ps, count, OQ.active.size());
+    for (GxQuery *q : OQ.active) q->oq_drew_not = true;
+    for (auto &d : g_drop) {
+        if (d.line && d.line != line) continue;
+        d.line = line; d.n++; d.vs = vs; d.ps = ps; d.count = count;
+        if (!OQ.active.empty()) d.in_query++;
+        return;
+    }
+}
+static void drop_status() {                       // the status thread
+    static uint64_t last;
+    uint64_t sum = 0;
+    for (auto &d : g_drop) sum += d.n;
+    if (sum == last) return;
+    last = sum;
+    std::string t;
+    for (auto &d : g_drop) {
+        if (!d.line) break;
+        char b[160];
+        snprintf(b, sizeof b, " line %d: %llu (%llu in an occlusion test; last VS %08x PS %08x, %u)", d.line, (unsigned long long)d.n, (unsigned long long)d.in_query, d.vs, d.ps, d.count);
+        t += b;
+    }
+    hlog("own: draws left out:%s", t.c_str());
+}
 static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UINT e) {
     if (!ctx_live(c)) return;
     if (!a || ((k == DK_INSTANCED || k == DK_INDEXED_INSTANCED) && !b)) return;      // nothing to draw
     std::lock_guard<std::mutex> lk(G.lock);
     PROF(PB_DRAW);
     RState *rs = ctx_rs(c);
-    if (!rs->st[ST_VS].shader) return;
+    if (!rs->st[ST_VS].shader) return draw_dropped(__LINE__, rs, a);
     if (g_watch_on == 2) {   // GUARDIANS_WATCH_BUFFERS=all: vertex buffers drawn for the first time, per frame (bursts = objects switched on)
         static uint64_t frame = ~0ull;
         static std::vector<std::pair<uint32_t, double>> firsts;   // size, age
@@ -3030,7 +3250,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     }
     gfx_reserve();
     DList *l = gfx_list();
-    if (!l) return;
+    if (!l) return draw_dropped(__LINE__, rs, a);
     if (dump_capturing() && rs->st[ST_PS].shader && rs->dsv && rs->dsv->res && rs->dsv->res->g) {   // GUARDIANS_DUMP_SRV_PS: its stencil
         static char want[24] = {1};
         if (want[0] == 1) { want[0] = 0; env_get("GUARDIANS_DUMP_SRV_PS", want, sizeof want); }
@@ -3132,7 +3352,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     ID3D12PipelineState *pso = gfx_pso(rs, ptype, rtf, nrt, dsf, samples);
     prof_end(PB_PSO, pt_pso);
     g_so_on = false;
-    if (!pso) { __atomic_add_fetch(&g_draws_no_pso, 1, __ATOMIC_RELAXED); return; }
+    if (!pso) { __atomic_add_fetch(&g_draws_no_pso, 1, __ATOMIC_RELAXED); return draw_dropped(__LINE__, rs, a); }
     if (!EC.valid) {
         memset(&EC, 0, sizeof EC);
         EC.valid = true;
@@ -3313,7 +3533,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             if (FAILED(G.d3d->CreateCommandSignature(&sd, NULL, __uuidof(ID3D12CommandSignature), (void **)&sig))) sig = NULL;
         }
         GxResource *args = g_ind_args;
-        if (!sig || !args) return;
+        if (!sig || !args) return draw_dropped(__LINE__, rs, a);
         GpuRes *ag = res_gpu(args);
         if (ag && ag->gpu_written && ag->r && !ag->shared) {
             __atomic_add_fetch(&g_ind_gpu, 1, __ATOMIC_RELAXED);
@@ -3327,11 +3547,11 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
                 else if (ag && ag->r) { ind_res = ag->r; ind_off = g_ind_off; }
             }
         }
-        if (!ind_res) return;
+        if (!ind_res) return draw_dropped(__LINE__, rs, a);
     }
     if (k == DK_INDEXED || k == DK_INDEXED_INSTANCED || (k == DK_INDIRECT && g_ind_indexed)) {
         D3D12_GPU_VIRTUAL_ADDRESS va; uint64_t n;
-        if (!rs->ib) return;
+        if (!rs->ib) return draw_dropped(__LINE__, rs, a);
         // A small CPU-written index buffer is copied for the draw: only the indices it reads (from its start index, which
         // becomes 0). The copy used to run from the bound offset to the buffer's end: 8 MB a frame for ~2600 draws.
         UINT isz = (rs->ib_fmt == 1 || rs->ib_fmt == DXGI_FORMAT_R32_UINT) ? 4 : 2;
@@ -3342,7 +3562,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             uint64_t o = rs->ib_off + start * isz, want = (uint64_t)a * isz;
             if (o < rs->ib->bd.ByteWidth && want) { ioff = o; iwant = want; exact = true; }
         }
-        if (!buffer_address(l, rs->ib, ioff, iwant, &va, &n, D3D12_RESOURCE_STATE_INDEX_BUFFER)) return;
+        if (!buffer_address(l, rs->ib, ioff, iwant, &va, &n, D3D12_RESOURCE_STATE_INDEX_BUFFER)) return draw_dropped(__LINE__, rs, a);
         if (exact) { if (k == DK_INDEXED) b = 0; else cc = 0; }
         D3D12_INDEX_BUFFER_VIEW ibv = {va, (UINT)n, (rs->ib_fmt == 1 || rs->ib_fmt == DXGI_FORMAT_R32_UINT) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT};
         l->IASetIndexBuffer(&ibv);
@@ -3351,7 +3571,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
         static volatile int32_t n;
         if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 4) hlog("own: a draw was left out (a submission while it was recorded)");
         gfx_list();
-        return;
+        return draw_dropped(__LINE__, rs, a);
     }
     PROF(PB_EMIT);
     {
@@ -3595,6 +3815,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     }
     bool predicated = oq_predicate_begin(l, rs->pred, rs->pred_value);   // under the game's SetPredication: skipped on the GPU (gx_query.inl)
     flare_quad_note(rs, k, a, b);                  // (GUARDIANS_FLARE_DIAG)
+    light_test_note(rs, k, a, b);                  // (GUARDIANS_LIGHT_DIAG)
     fsl_note(rs);                                 // (GUARDIANS_LUMA)
     if (qt_on()) {
         const D3D11_DEPTH_STENCIL_DESC *z = rs->depth ? (const D3D11_DEPTH_STENCIL_DESC *)rs->depth->desc : NULL;

@@ -84,7 +84,8 @@ struct GxObj {
     void **vtbl;
     volatile int64_t refs;
     GxDevice *dev;
-    uint32_t type, cls;
+    uint32_t type;
+    uint16_t cls, dying;                // dying: its last reference is gone, waiting to be freed (obj_die)
     uint64_t x20, x28, x30, x38;
 };
 static_assert(sizeof(GxObj) == 0x40, "object header");
@@ -165,7 +166,7 @@ struct GxQuery : GxObj {
     // occlusion queries on the GPU (gx_query.inl): the heap slot, whether it is counting in list oq_list, its last End's
     // submission; split: its last Begin / End did not count (answered "visible")
     int32_t oq_slot;
-    bool oq_active, oq_issued, oq_split;
+    bool oq_active, oq_issued, oq_split, oq_drew_not;   // (drew_not: the engine left a draw inside it out)
     uint32_t oq_list;
     uint64_t oq_fence;
     uint64_t made_from;                 // the game's CreateQuery / CreatePredicate call (GUARDIANS_QUERY_SITES)
@@ -272,11 +273,12 @@ static void log_iid(const char *who, const GUID *g) {
 // Common methods: AddRef / Release / GetDevice / SetName / private data
 static ULONG STDMETHODCALLTYPE obj_addref(GxObj *o) { return (ULONG)__atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); }
 static void obj_free(GxObj *o);
+static void obj_die(GxObj *o);
 struct GxResource;
 static void at_freed(GxResource *r);   // gx_argtrace.inl
 static ULONG STDMETHODCALLTYPE obj_release(GxObj *o) {
     int64_t r = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    if (r == 0) obj_free(o);
+    if (r == 0) obj_die(o);
     return (ULONG)(r < 0 ? 0 : r);
 }
 static ULONG STDMETHODCALLTYPE obj_release_keep(GxObj *o) {   // device, contexts, DXGI objects: never freed
@@ -312,7 +314,11 @@ static void pm_drop(struct GxResource *r);               // gx_render.inl: a res
 static void view_gpu_free(struct GxView *v);
 static void obj_free(GxObj *o) {
     if (o->cls < 32) __atomic_sub_fetch(&g_live[o->cls], 1, __ATOMIC_RELAXED);
-    switch (o->cls) {
+    Cls cls = (Cls)o->cls;
+    if (cls == C_RESOURCE || cls == C_VIEW || cls == C_SHADER || cls == C_LAYOUT || cls == C_STATE || cls == C_QUERY) {
+        o->vtbl = NULL; o->x28 = 0; o->x38 = 0;   // a pointer the game kept past this is not taken for an object
+    }
+    switch (cls) {
     case C_RESOURCE: {
         GxResource *r = (GxResource *)o;
         at_freed(r); addr_index_remove(r); pm_drop(r);
@@ -330,6 +336,69 @@ static void obj_free(GxObj *o) {
     case C_LINKAGE: delete o; break;
     default: break;                     // devices, contexts, DXGI objects stay
     }
+}
+// A released object is freed 16 frames later (or after a second without frames), by a thread of its own. The calls a
+// command list recorded name objects without holding them: a list that ran after the game had released one of its
+// vertex buffers bound freed memory, and the unbinding freed it again (heap corruption "block not busy", in
+// ctx_set_vbs under ctx_execute_command_list, 92-276 s into play) - or drew with whatever object had that memory by
+// then. Lists that run again and again (bundles) hold their objects themselves (gx_defer.inl: hold_list).
+// GUARDIANS_QUARANTINE=0: freed at once.
+struct Grave { GxObj *o; uint64_t frame; double t; };
+static std::mutex g_grave_lock;
+static std::vector<Grave> g_grave;
+static volatile int64_t g_late_uses, g_graves, g_grave_kept;   // dead objects bound again; waiting now; kept because bound
+static uint64_t frames_now();                     // gx_render.inl
+static void alias_forget(GxResource *r);          // gx_render.inl: no new texture shares a dead one's memory
+static DWORD WINAPI grave_thread(void *) {
+    for (;;) {
+        Sleep(10);
+        std::vector<Grave> due;
+        uint64_t f = frames_now();
+        double t = now_s();
+        {
+            std::lock_guard<std::mutex> g(g_grave_lock);
+            size_t keep = 0;
+            for (size_t i = 0; i < g_grave.size(); i++) {
+                if (f - g_grave[i].frame >= 16 || t - g_grave[i].t >= 1.0) due.push_back(g_grave[i]);
+                else g_grave[keep++] = g_grave[i];
+            }
+            g_grave.resize(keep);
+            __atomic_store_n(&g_graves, (int64_t)keep, __ATOMIC_RELAXED);
+        }
+        for (Grave &x : due) {
+            if (__atomic_load_n(&x.o->refs, __ATOMIC_ACQUIRE) > 0) {   // a list bound it late: looked at again later
+                __atomic_add_fetch(&g_grave_kept, 1, __ATOMIC_RELAXED);
+                x.frame = f; x.t = t;
+                std::lock_guard<std::mutex> g(g_grave_lock);
+                g_grave.push_back(x);
+                continue;
+            }
+            obj_free(x.o);
+        }
+    }
+    return 0;
+}
+static bool quarantine_on() {
+    static int on = -1;
+    if (on < 0) {
+        static std::mutex m;
+        std::lock_guard<std::mutex> g(m);
+        if (on < 0) {
+            char v[8];
+            int want = !(env_get("GUARDIANS_QUARANTINE", v, sizeof v) && v[0] == '0');
+            if (want) { HANDLE h = CreateThread(NULL, 0, grave_thread, NULL, 0, NULL); if (h) CloseHandle(h); else want = 0; }
+            hlog("own: released objects are freed %s", want ? "16 frames later" : "at once");
+            on = want;
+        }
+    }
+    return on > 0;
+}
+static void obj_die(GxObj *o) {
+    if (o->cls == C_CMDLIST || !quarantine_on()) { obj_free(o); return; }
+    if (__atomic_exchange_n(&o->dying, (uint16_t)1, __ATOMIC_ACQ_REL)) return;   // (bound late and let go again: it still waits)
+    if (o->cls == C_RESOURCE) { addr_index_remove((GxResource *)o); alias_forget((GxResource *)o); }
+    std::lock_guard<std::mutex> g(g_grave_lock);
+    g_grave.push_back({o, frames_now(), now_s()});
 }
 template <class T> static T *made(T *o) {
     if (o->cls < 32) { __atomic_add_fetch(&g_live[o->cls], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_made[o->cls], 1, __ATOMIC_RELAXED); }
@@ -2782,6 +2851,15 @@ static DWORD WINAPI status_thread(LPVOID) {
              (unsigned long long)G.snapshots, (unsigned long long)(G.snap_bytes >> 10), (unsigned long long)G.readbacks, (unsigned long long)G.readbacks_busy, (unsigned long long)G.cpu_rewrites, (unsigned long long)G.depth_copies, (unsigned long long)G.untiled, (unsigned long long)G.untile_deferred, (long long)g_replays, (long long)g_replayed_cmds,
              (long long)g_live[C_RESOURCE],
              (long long)g_made[C_RESOURCE], (long long)g_live[C_VIEW], (long long)g_live[C_SHADER], (long long)g_live[C_STATE]);
+        drop_status();
+        {
+            static int64_t last;
+            int64_t now = g_probe_faults;
+            if (now != last) { hlog("own: memory checks: %lld pages could not be read in the last 10 s", (long long)(now - last)); last = now; }
+        }
+        if (g_graves || g_late_uses)
+            hlog("own: released objects: %lld waiting to be freed; bound again after their release %lld times (%lld kept longer for it)", (long long)g_graves,
+                 (long long)g_late_uses, (long long)g_grave_kept);
         hlog("own: streaming: resource min LOD made finer %lld times, coarser %lld; view min LOD changed %lld; textures waiting for mips %llu; "
              "draws skipped for a failed pipeline %lld; indirect draws: arguments read by the CPU %lld (shared memory %lld; read 0 and dropped %lld), "
              "on the GPU %lld; dropped ones with arguments by the present %lld of %lld; fences inserted: immediate %lld, deferred %lld, DMA %lld; "
