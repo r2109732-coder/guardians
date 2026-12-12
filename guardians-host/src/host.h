@@ -83,6 +83,12 @@ bool kbm_reserved(uint16_t code);                // F1 and F8 stay ours
 void kbm_start(HWND game);                       // the input thread (raw mouse, the menu's hotkeys); not in test runs
 bool kbm_read(KbmPad *out);                      // the keyboard and mouse now, as a controller; false when not in play
 bool kbm_hides_cursor();                         // the game window hides the cursor (in play, in front, menu closed)
+std::wstring kbm_label(int action);              // what a key row does (follows the controller layout)
+std::wstring kbm_pad(int action);                // the controller button that does it (follows the controller layout)
+// xbox_input.cpp: the controller layout - 0 the game's own (Halo 5's presets), 1 Halo Infinite's
+int controller_layout();
+void set_controller_layout(int v);
+uint16_t layout_xinput_button(uint16_t b);       // a game action's XInput button under the layout in use
 void game_log_start(Image *game);                // game_log.cpp: the game's own log in ours (GUARDIANS_GAME_LOG=0: off)
 // launcher.cpp: the menu over the game (Resume, the settings, Controls, Quit)
 void menu_open_in_game();

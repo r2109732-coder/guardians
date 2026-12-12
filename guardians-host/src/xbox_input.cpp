@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <string.h>
 
+void set_setting(const wchar_t *section, const wchar_t *key, const std::wstring &value);   // host.cpp
 static const GUID IID_IGamepad = wguid("082e402c-07df-45e1-a5ab-a3127af197b5");
 static const GUID IID_IController = wguid("9776ff56-9bfd-4581-ad45-b645bba526d6");
 void *xbox_user();                                       // xbox_user.cpp
@@ -567,6 +568,110 @@ void input_rec_marker() {
     hlog("input: marker %d (F8) at %.1f s of play%s", n, wall, shot ? "; screenshot asked for" : "");
 }
 
+// ---- the controller layout: the game's own (Halo 5's presets) or Halo Infinite's ([controls] controller_layout =
+// halo5 | infinite in data\guardians.ini, the launcher's Controls page; GUARDIANS_LAYOUT overrides it in test runs)
+// The game keeps a button mapping per controller (game+0x4f314d0, 8 blocks of 0xdc bytes) that its chosen preset fills
+// (its controller-mapping tag: game+0xfb5280 -> 0xfcbdc0 -> 0xa2b168) and that gameplay reads every frame
+// (game+0x82726c). At +8: 47 ints, one per action in the tag's order, each the button that does it (0 LT, 1 RT, 2-5
+// D-pad up / down / left / right, 6 Menu, 7 View, 8 left stick click, 9 right stick click, 10 A, 11 B, 12 X, 13 Y,
+// 14 LB, 15 RB). Halo Infinite's default layout is Halo 5's Default with three buttons moved: melee on the right stick
+// click, crouch / slide on B, the equipment (here the Thruster Pack) on RB; its vehicles keep RB / LB (ascend /
+// descend). So the Infinite layout moves the Spartan's own actions that way (RB -> right stick click -> B -> RB): melee
+// and ground pound ("hold melee in the air") to the right stick, crouch to B, the thruster to RB, and the Mantis's melee
+// and crouch with them. Vehicles, the menus' accept and cancel (A / B: the game's menus keep B to go back), Start and
+// Back stay as the game's preset has them. The game's Default preset (2026-12-01 log): jump A, switch weapon Y,
+// contextual action X, melee RB, equipment B, grenade LB, fire RT, crouch RS, zoom LT, ground pound RB, sprint LS. It
+// is written over the game's mapping each time the game writes one (a preset picked, a profile loaded) and the game's
+// own is put back when the option is turned off.
+// Only for the build of the game these addresses belong to (its image size is checked, as game_log.cpp does).
+static const char *const k_map_names[47] = {"jump", "switch weapon", "contextual action", "melee attack", "equipment", "throw grenade",
+    "primary fire", "crouch", "zoom", "ground pound", "switch grenade prev", "switch grenade next", "secondary fire", "tertiary fire",
+    "vehicle trick primary", "vehicle trick secondary", "vehicle VTOL lift", "vehicle VTOL drop", "spartan tracking",
+    "secondary contextual action", "navpoint signal", "start", "back", "lean left", "lean right", "night vision", "accept", "cancel",
+    "machinima lower weapon", "machinima camera enable", "machinima camera control", "machinima camera debug", "lift editor",
+    "drop editor", "push to talk", "cinematic skip", "fireteam", "regroup", "activate minimap", "loadout menu", "sprint",
+    "skip killcam", "mantis fire primary", "mantis fire secondary", "mantis melee attack", "mantis crouch", "change zoom level"};
+static volatile LONG g_layout = -1;                      // 0 Halo 5 (the game's presets), 1 Halo Infinite
+int controller_layout() {
+    if (g_layout < 0) {
+        wchar_t v[32] = {};
+        std::wstring s = test_mode() && GetEnvironmentVariableW(L"GUARDIANS_LAYOUT", v, 32) ? std::wstring(v) : setting(L"controls", L"controller_layout", L"halo5");
+        InterlockedExchange(&g_layout, !_wcsicmp(s.c_str(), L"infinite") ? 1 : 0);
+        hlog("input: controller layout %s", g_layout ? "Halo Infinite" : "Halo 5 (the game's own presets)");
+    }
+    return g_layout;
+}
+void set_controller_layout(int v) {
+    v = v ? 1 : 0;
+    InterlockedExchange(&g_layout, v);
+    set_setting(L"controls", L"controller_layout", v ? L"infinite" : L"halo5");
+    hlog("input: controller layout set to %s", v ? "Halo Infinite" : "Halo 5 (the game's own presets)");
+}
+// the game build the mapping's address belongs to (before the game is loaded - the start screen - it is taken as fitting)
+static bool layout_game_ok() {
+    static int ok = -1;
+    if (ok < 0) {
+        Image *im = find_image(0x140000000ull);
+        if (!im) return true;
+        ok = (uint64_t)im->base == 0x140000000ull && im->size == 107188224;
+        if (!ok) hlog("input: the controller layout option is not for this build of the game: the game's own layout stays");
+    }
+    return ok == 1;
+}
+static int layout_move(int b) { return b == 15 ? 9 : b == 9 ? 11 : b == 11 ? 15 : b; }   // RB -> RS click -> B -> RB
+// a game action's controller button under the layout in use (XInput bits): the keyboard's keys follow it
+uint16_t layout_xinput_button(uint16_t b) {
+    if (controller_layout() != 1 || !layout_game_ok()) return b;
+    if (b == XINPUT_GAMEPAD_RIGHT_SHOULDER) return XINPUT_GAMEPAD_RIGHT_THUMB;
+    if (b == XINPUT_GAMEPAD_RIGHT_THUMB) return XINPUT_GAMEPAD_B;
+    if (b == XINPUT_GAMEPAD_B) return XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    return b;
+}
+static void layout_tick() {
+    static int32_t game_map[8][47], ours[8][47];
+    static bool written[8];
+    static double next_look;
+    static int logs;
+    double t = now_s();
+    if (t < next_look) return;                           // a few times a second is enough
+    next_look = t + 0.25;
+    if (!find_image(0x140000000ull) || !layout_game_ok()) return;
+    int want = controller_layout();
+    for (int c = 0; c < 8; c++) {
+        int32_t *m = (int32_t *)(0x144f314d0ull + (uint64_t)c * 0xdc + 8);
+        int32_t cur[47];
+        memcpy(cur, m, sizeof cur);
+        bool is_ours = written[c] && !memcmp(cur, ours[c], sizeof cur);
+        if (want == 1) {
+            if (is_ours) continue;
+            // the game wrote a mapping (or this is the first look): it is the game's own from now on (logged when new)
+            if (logs < 24 && memcmp(cur, game_map[c], sizeof cur)) {
+                logs++;
+                std::string s;
+                for (int i = 0; i < 47; i++) { char b[48]; snprintf(b, sizeof b, "%s%s %d", i ? ", " : "", k_map_names[i], cur[i]); s += b; }
+                hlog("input: the game's button mapping for controller %d: %s", c, s.c_str());
+            }
+            memcpy(game_map[c], cur, sizeof cur);
+            int moved = 0;
+            auto moves = [](int i) { return i == 3 || i == 4 || i == 7 || i == 9 || i == 44 || i == 45; };   // melee, equipment, crouch,
+                                                                                         // ground pound, Mantis melee and crouch
+            for (int i = 0; i < 47; i++) {
+                ours[c][i] = moves(i) ? layout_move(cur[i]) : cur[i];
+                if (ours[c][i] != cur[i]) moved++;
+            }
+            memcpy(m, ours[c], sizeof cur);
+            written[c] = true;
+            if (logs < 48 && moved) { logs++; hlog("input: Halo Infinite layout on controller %d (%d actions moved: melee %d, crouch %d, equipment %d)", c, moved, ours[c][3], ours[c][7], ours[c][4]); }
+        } else if (written[c]) {
+            if (is_ours) {
+                memcpy(m, game_map[c], sizeof cur);
+                if (logs < 48) { logs++; hlog("input: the game's own layout back on controller %d", c); }
+            }
+            written[c] = false;
+        }
+    }
+}
+
 // ---- objects
 struct Pad;
 static std::mutex g_lock;
@@ -588,6 +693,7 @@ static PadState read_pad(Pad *p) {
         }
         hold_for_menu(&s);
         rec_reading(p->slot, c, s);
+        layout_tick();
     }
     static uint32_t last[4];
     static volatile LONG changes;

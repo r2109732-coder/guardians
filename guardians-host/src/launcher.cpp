@@ -2,8 +2,9 @@
 // Before the game loads, a window over the game's own splash art (the player's copy: SplashScreen_release.png next to
 // the game's exe) lists Play, the settings our host and engine use, Controls, the game's exe and Quit. In the game, F1
 // or Back + Start held for a second (kbm.cpp) opens it over the game with Resume, Controls, the settings and Quit game;
-// the game reads an idle controller while it is open (xbox_input.cpp). The Controls page binds the keyboard and mouse to
-// the controller's buttons (kbm.cpp): a key and an alternate per action, mouse sensitivity, invert Y.
+// the game reads an idle controller while it is open (xbox_input.cpp). The Controls page picks the controller layout
+// (the game's own, or Halo Infinite's: xbox_input.cpp) and binds the keyboard and mouse to the controller's buttons
+// (kbm.cpp): a key and an alternate per action, mouse sensitivity, invert Y.
 // It runs on its own thread (COM there, so the game's threads stay clean) and is driven by controller (XInput: D-pad /
 // left stick, A, B, X, Start), mouse (hover, click, wheel; the cursor hides after 10 s without moving) or keyboard
 // (arrows, Enter, Esc, Delete). The game starts only from Play; "--play" on the command line, launcher=skip in the ini
@@ -151,7 +152,7 @@ void build_rows() {
         S.result = 1;
     }, L"Start Halo 5: Guardians with these settings."});
     Row controls = {L"CONTROLS", nullptr, [](int) { open_page(1); },
-                    L"The keyboard and mouse: which key presses which of the controller's buttons, and how fast the mouse turns the view."};
+                    L"The controller layout (the game's own or Halo Infinite's), and the keyboard and mouse: which key does what, and how fast the mouse turns the view."};
     if (g) S.rows.push_back(controls);
     S.rows.push_back({L"DISPLAY", [] { return std::wstring(_wcsicmp(S.display.c_str(), L"windowed") ? L"Fullscreen" : L"Windowed"); },
         [](int) {
@@ -199,9 +200,17 @@ void build_rows() {
     else S.rows.push_back({L"QUIT", nullptr, [](int) { S.result = 0; }, L"Close without playing."});
 }
 
-// the Controls page: one row per action (its key and alternate), then the mouse, the defaults and Back
+// the Controls page: the controller layout, one row per action (its key and alternate), then the mouse, the defaults
+// and Back
 void build_control_rows() {
     S.rows.clear();
+    S.rows.push_back({L"Controller layout", [] { return std::wstring(controller_layout() ? L"Halo Infinite" : L"Halo 5 (the game's)"); },
+        [](int) {
+            set_controller_layout(!controller_layout());
+            S.note = controller_layout()
+                ? L"Halo Infinite: melee on the right stick click, crouch and slide on B, the Thruster Pack on RB. Keep the game's button layout on Default."
+                : L"Halo 5: the button layout chosen in the game's own settings.";
+        }, L""});
     for (int i = 0; i < g_kbm_count; i++) {
         Row r = {g_kbm_actions[i].label, nullptr, nullptr, L""};
         r.action = i;
@@ -347,7 +356,7 @@ void draw_main(D2D1_SIZE_F sz, float k, float x) {
 }
 
 void draw_controls(D2D1_SIZE_F sz, float k, float x) {
-    text(L"KEYBOARD AND MOUSE", S.f_small, D2D1::RectF(x, 345 * k, x + 600 * k, 385 * k), rgba(0x5aa9e6));
+    text(L"CONTROLLER, KEYBOARD AND MOUSE", S.f_small, D2D1::RectF(x, 345 * k, x + 600 * k, 385 * k), rgba(0x5aa9e6));
     float cx_pad = x + 500 * k;
     S.cx_key = x + 760 * k;
     S.cx_alt = x + 1040 * k;
@@ -374,9 +383,10 @@ void draw_controls(D2D1_SIZE_F sz, float k, float x) {
             fill(D2D1::RectF(S.row_x0, y, S.row_x0 + 6 * k, y + S.row_h - 2 * k), rgba(0xffffff));
         } else if (i == S.hover) fill(D2D1::RectF(S.row_x0, y, S.row_x1, y + S.row_h - 2 * k), rgba(0xb4c3d2, 0.06f));
         fill(D2D1::RectF(x, y + S.row_h - 2 * k, S.row_x1, y + S.row_h - 1 * k), rgba(0x8899aa, 0.18f));
-        text(r.label, S.f_ctl, D2D1::RectF(x + 18 * k, y, cx_pad - 10 * k, y + S.row_h - 2 * k), on ? rgba(0xffffff) : rgba(0xb9c2cb));
+        std::wstring label = r.action >= 0 ? kbm_label(r.action) : std::wstring(r.label);
+        text(label.c_str(), S.f_ctl, D2D1::RectF(x + 18 * k, y, cx_pad - 10 * k, y + S.row_h - 2 * k), on ? rgba(0xffffff) : rgba(0xb9c2cb));
         if (r.action >= 0) {
-            text(g_kbm_actions[r.action].pad, S.f_ctl_light, D2D1::RectF(cx_pad, y, S.cx_key - 10 * k, y + S.row_h - 2 * k), rgba(0x8fa6bd));
+            text(kbm_pad(r.action).c_str(), S.f_ctl_light, D2D1::RectF(cx_pad, y, S.cx_key - 10 * k, y + S.row_h - 2 * k), rgba(0x8fa6bd));
             for (int c = 0; c < 2; c++) {
                 float c0 = c ? S.cx_alt : S.cx_key, c1 = (c ? S.cx_end : S.cx_alt) - 16 * k;
                 bool cell = on && S.col == c;
@@ -405,11 +415,12 @@ void draw_controls(D2D1_SIZE_F sz, float k, float x) {
     D2D1_COLOR_F c = rgba(0xf0b050);
     if (S.listening >= 0) {
         DWORD left = 5 - std::min<DWORD>(5, (GetTickCount() - S.listen_since) / 1000);
-        line = std::wstring(L"Press the key or mouse button for ") + S.rows[S.listening].label + L" (" + std::to_wstring(left) +
+        line = std::wstring(L"Press the key or mouse button for ") + kbm_label(S.rows[S.listening].action) + L" (" + std::to_wstring(left) +
                L" s; B on a controller cancels).";
         c = rgba(0xd8dde2);
     } else if (line.empty())
-        line = L"Names follow the game's Default controller layout. The controller works as always; these keys press its buttons.";
+        line = controller_layout() ? L"Names follow Halo Infinite's controller layout. These keys press the controller's buttons."
+                                   : L"Names follow the game's Default controller layout. The controller works as always; these keys press its buttons.";
     if (line == S.note) c = rgba(0xf0b050);
     else if (S.listening < 0) c = rgba(0x8fa6bd);
     text(line.c_str(), S.f_ctl_light, D2D1::RectF(x, 940 * k, x + 1500 * k, 975 * k), c);

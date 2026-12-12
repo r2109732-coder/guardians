@@ -210,7 +210,7 @@ std::wstring kbm_bind(int a, int s, uint16_t code) {
                 if ((i != a || j != s) && g_keys[i][j] == code) {
                     g_keys[i][j] = 0;
                     save_locked(i);
-                    std::wstring what = g_kbm_actions[i].label;
+                    std::wstring what = kbm_label(i);
                     what = what.substr(0, what.find(L';'));            // "Thruster Pack; menus: back" -> "Thruster Pack"
                     note = kbm_key_name(code) + L" moved here from " + what + L", which has no key there now.";
                 }
@@ -322,6 +322,28 @@ void kbm_start(HWND game) {
     if (t) CloseHandle(t);
 }
 bool kbm_hides_cursor() { return g_capturing; }
+// a key row's action and the controller button that does it, in the controller layout in use (Halo Infinite's moves
+// melee to the right stick click, crouch to B - which is also back in the menus - and the thruster to RB)
+std::wstring kbm_label(int a) {
+    if (a < 0 || a >= g_kbm_count) return L"";
+    const KbmAction &k = g_kbm_actions[a];
+    if (layout_xinput_button(XINPUT_GAMEPAD_B) != XINPUT_GAMEPAD_B) {
+        if (!wcscmp(k.id, L"thruster")) return L"Thruster Pack";
+        if (!wcscmp(k.id, L"crouch")) return L"Crouch, slide; menus: back";
+    }
+    return k.label;
+}
+std::wstring kbm_pad(int a) {
+    if (a < 0 || a >= g_kbm_count) return L"";
+    const KbmAction &k = g_kbm_actions[a];
+    if (k.target != KT_BUTTON) return k.pad;
+    switch (layout_xinput_button(k.button)) {
+    case XINPUT_GAMEPAD_B: return L"B";
+    case XINPUT_GAMEPAD_RIGHT_SHOULDER: return L"RB";
+    case XINPUT_GAMEPAD_RIGHT_THUMB: return L"Right stick click";
+    default: return k.pad;
+    }
+}
 
 bool kbm_read(KbmPad *o) {
     *o = KbmPad();
@@ -340,7 +362,7 @@ bool kbm_read(KbmPad *o) {
         if (!down(g_keys[i][0]) && !down(g_keys[i][1])) continue;
         const KbmAction &a = g_kbm_actions[i];
         switch (a.target) {
-        case KT_BUTTON: o->buttons |= a.button; break;
+        case KT_BUTTON: o->buttons |= layout_xinput_button(a.button); break;   // the game's action: its button in the layout in use
         case KT_LT: o->lt = 255; break;
         case KT_RT: o->rt = 255; break;
         case KT_MOVE_F: f = 1; break;
