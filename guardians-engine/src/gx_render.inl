@@ -166,7 +166,7 @@ struct Gfx {
     // what the game rendered last into a swap-chain buffer (presented)
     GxResource *last_sc;
     uint64_t frames, draws, dispatches, pso_made, pso_failed, uploads, snapshots, snap_bytes, depth_copies, untiled;
-    uint64_t untile_bytes_frame, untile_deferred, mips_waiting, readbacks, cpu_rewrites;
+    uint64_t untile_bytes_frame, untile_deferred, mips_waiting, readbacks, readbacks_busy, cpu_rewrites;
     uint64_t res_made;                            // D3D12 resources made for the game's (the pool's misses)
     bool ready;
     bool tier3;                                   // resource binding tier 3: descriptors a shader never reads may stay unwritten
@@ -3919,17 +3919,25 @@ static void res_queue_readback(DList *l, GxResource *r) {
     g->rbseq[k] = ++g->rb_next;
     g->rb_fence = g->rbf[k];
 }
-// Map(READ) of a staging buffer the GPU copied into: its bytes into title memory (waits only if that GPU work is not
-// done yet)
-static void rd_readback(GxResource *r) {
-    if (!r->g || !r->g->rb_fence || !r->g->rb) return;
+// Map(READ) of a staging buffer the GPU copied into: its bytes into title memory, as D3D11 does it - the bytes of the
+// LAST copy into it. With D3D11_MAP_FLAG_DO_NOT_WAIT and that copy not done yet: DXGI_ERROR_WAS_STILL_DRAWING and
+// nothing changes; without the flag: wait for that copy.
+// The exposure (2026-12-01): the game copies its exposure data into one of 8 staging buffers a frame (game+0x5db4bf,
+// the ring index at game+0x4d86748) and reads the same one right after with DO_NOT_WAIT (game+0x946d2c); while it is
+// "still drawing" it tries the one before, and so on - so it gets the newest copy the GPU has finished, a frame or two
+// old. Here Map always succeeded and gave the copy from 8 frames before (the newest FINISHED copy of that buffer),
+// which the game took as this frame's: its auto-exposure (game+0x946b78) chased data 8+ frames late, overshot and
+// swung - whole frames saturated yellow / orange, then nearly black, about once a second in combat (recorded play
+// of 2026-11-30). GUARDIANS_READBACK_OLD=1: that old way (test); GUARDIANS_READBACK_WAIT=1: always wait.
+static HRESULT rd_readback(GxResource *r, bool dont_wait) {
+    if (!r->g || !r->g->rb) return S_OK;                // never copied into by the GPU: the title's own bytes
     PROF(PB_READBACK);
     std::lock_guard<std::mutex> lk(G.lock);
     GpuRes *g = r->g;
-    if (!g->rb_fence) return;
-    static int wait_always = -1;                 // GUARDIANS_READBACK_WAIT=1: wait for the newest copy (the old way)
+    static int wait_always = -1, old_way = -1;
     if (wait_always < 0) { char v[8]; wait_always = env_get("GUARDIANS_READBACK_WAIT", v, sizeof v) && v[0] == '1'; }
-    // the newest finished copy not given yet; none (and never one given, or asked to): wait for the newest
+    if (old_way < 0) { char v[8]; old_way = env_get("GUARDIANS_READBACK_OLD", v, sizeof v) && v[0] == '1'; }
+    if (old_way && !g->rb_fence) return S_OK;
     uint64_t done = G.fence->GetCompletedValue();
     int slot = -1, newest = -1;
     for (int i = 0; i < 3; i++) {
@@ -3937,13 +3945,49 @@ static void rd_readback(GxResource *r) {
         if (newest < 0 || g->rbseq[i] > g->rbseq[newest]) newest = i;
         if (g->rbf[i] <= done && g->rbseq[i] > g->rb_given && (slot < 0 || g->rbseq[i] > g->rbseq[slot])) slot = i;
     }
-    if (newest < 0) return;
-    if (wait_always > 0 || (slot < 0 && !g->rb_given)) {
+    if (newest < 0) return S_OK;
+    if (!old_way) {
+        if (g->rbseq[newest] == g->rb_given) return S_OK;   // the last copy's bytes are in title memory already
+        slot = newest;
+        if (g->rbf[slot] > done) {
+            if (dont_wait && !wait_always) { G.readbacks_busy++; return DXGI_ERROR_WAS_STILL_DRAWING; }
+            if (G.submitted < g->rbf[slot]) gfx_submit();
+            gfx_wait(g->rbf[slot]);
+        }
+    } else if (wait_always > 0 || (slot < 0 && !g->rb_given)) {
         slot = newest;
         if (G.submitted < g->rbf[slot]) gfx_submit();
         gfx_wait(g->rbf[slot]);
     }
-    if (slot < 0) return;                           // nothing newer finished yet: the title keeps the last values
+    // GUARDIANS_RB_LOG=1 (diagnostic): every Map(READ) of a staging buffer as a "[rb]" line - which copy it got (or
+    // none newer: the title's bytes stay), how many submissions old, and the first and last 16 bytes as floats
+    static int rb_log = -1;
+    if (rb_log < 0) { char v[8]; rb_log = env_get("GUARDIANS_RB_LOG", v, sizeof v) && v[0] == '1'; }
+    if (rb_log) {
+        static volatile int32_t n;
+        if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 60000) {
+            const float *t = (const float *)res_cpu(r);
+            UINT nf = r->bd.ByteWidth / 4;
+            if (slot < 0)
+                hlog("own: [rb] frame %llu %p: none newer finished (newest copy from submission %llu, done %llu): the title's bytes stay: %g %g %g %g | %g %g %g %g",
+                     (unsigned long long)G.frames, (void *)r, (unsigned long long)g->rbf[newest], (unsigned long long)done, t[0], t[1], t[2], t[3],
+                     nf >= 4 ? t[nf - 4] : 0.f, nf >= 4 ? t[nf - 3] : 0.f, nf >= 4 ? t[nf - 2] : 0.f, nf >= 4 ? t[nf - 1] : 0.f);
+            else {
+                void *q = NULL;
+                D3D12_RANGE rr0 = {0, (SIZE_T)g->bytes};
+                if (SUCCEEDED(g->rbs[slot]->Map(0, &rr0, &q)) && q) {
+                    const float *f = (const float *)q;
+                    hlog("own: [rb] frame %llu %p: copy %llu from submission %llu (%llu submitted, done %llu): %g %g %g %g | %g %g %g %g", (unsigned long long)G.frames,
+                         (void *)r, (unsigned long long)g->rbseq[slot], (unsigned long long)g->rbf[slot], (unsigned long long)G.submitted,
+                         (unsigned long long)done, f[0], f[1], f[2], f[3], nf >= 4 ? f[nf - 4] : 0.f, nf >= 4 ? f[nf - 3] : 0.f, nf >= 4 ? f[nf - 2] : 0.f,
+                         nf >= 4 ? f[nf - 1] : 0.f);
+                    D3D12_RANGE none0 = {0, 0};
+                    g->rbs[slot]->Unmap(0, &none0);
+                }
+            }
+        }
+    }
+    if (slot < 0) return S_OK;                      // (old way) nothing newer finished yet: the title keeps the last values
     g->rb_given = g->rbseq[slot];
     if (g->rbseq[slot] == g->rb_next) g->rb_fence = 0;
     void *p = NULL;
@@ -3968,6 +4012,7 @@ static void rd_readback(GxResource *r) {
         g->rbs[slot]->Unmap(0, &none);
         G.readbacks++;
     }
+    return S_OK;
 }
 static void rd_copy_resource(GxContext *c, GxResource *dst, GxResource *src) {
     if (!ctx_live(c) || !dst || !src) return;

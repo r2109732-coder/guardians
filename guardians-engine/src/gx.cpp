@@ -1304,7 +1304,10 @@ static HRESULT STDMETHODCALLTYPE ctx_map(GxContext *, GxResource *r, UINT sub, U
             hlog("own: late: buffer %p (%u B) unchanged between the dispatch that took it and its next Map (type %u)", (void *)r, r->bd.ByteWidth, type);
         r->g->late_hash = 0;
     }
-    if (type == D3D11_MAP_READ || type == D3D11_MAP_READ_WRITE) rd_readback(r);
+    if (type == D3D11_MAP_READ || type == D3D11_MAP_READ_WRITE) {
+        HRESULT hr = rd_readback(r, (flags & D3D11_MAP_FLAG_DO_NOT_WAIT) != 0);
+        if (hr != S_OK) { m->pData = NULL; return hr; }   // DXGI_ERROR_WAS_STILL_DRAWING: the title tries an older copy
+    }
     if (type == D3D11_MAP_READ || type == D3D11_MAP_READ_WRITE) {
         static volatile int32_t w;
         char from[64];
@@ -2773,10 +2776,10 @@ static DWORD WINAPI status_thread(LPVOID) {
         if (i == 1 || i == 3) ctx_scan(g_dev->immediate, "immediate");
         if (i == 1 || i == 3) hlog("own: game shader checksums: %lld as ours, %lld not", (long long)g_sig_ok, (long long)g_sig_bad);
         hlog("own: frames %llu (%llu of the game's); draws %llu, dispatches %llu, pipelines %llu (%llu failed), uploads %llu, "
-             "snapshots %llu (%llu KiB), readbacks %llu, buffers rewritten by the CPU %llu, depth copies %llu, subresources untiled %llu (%llu deferred to a later frame); command lists replayed %lld (%lld calls); live resources %lld (made %lld), views %lld, shaders %lld, states %lld",
+             "snapshots %llu (%llu KiB), readbacks %llu (%llu answered \"still drawing\"), buffers rewritten by the CPU %llu, depth copies %llu, subresources untiled %llu (%llu deferred to a later frame); command lists replayed %lld (%lld calls); live resources %lld (made %lld), views %lld, shaders %lld, states %lld",
              (unsigned long long)g_pr.frames, (unsigned long long)G.frames, (unsigned long long)G.draws, (unsigned long long)G.dispatches,
              (unsigned long long)G.pso_made, (unsigned long long)G.pso_failed, (unsigned long long)G.uploads,
-             (unsigned long long)G.snapshots, (unsigned long long)(G.snap_bytes >> 10), (unsigned long long)G.readbacks, (unsigned long long)G.cpu_rewrites, (unsigned long long)G.depth_copies, (unsigned long long)G.untiled, (unsigned long long)G.untile_deferred, (long long)g_replays, (long long)g_replayed_cmds,
+             (unsigned long long)G.snapshots, (unsigned long long)(G.snap_bytes >> 10), (unsigned long long)G.readbacks, (unsigned long long)G.readbacks_busy, (unsigned long long)G.cpu_rewrites, (unsigned long long)G.depth_copies, (unsigned long long)G.untiled, (unsigned long long)G.untile_deferred, (long long)g_replays, (long long)g_replayed_cmds,
              (long long)g_live[C_RESOURCE],
              (long long)g_made[C_RESOURCE], (long long)g_live[C_VIEW], (long long)g_live[C_SHADER], (long long)g_live[C_STATE]);
         hlog("own: streaming: resource min LOD made finer %lld times, coarser %lld; view min LOD changed %lld; textures waiting for mips %llu; "
