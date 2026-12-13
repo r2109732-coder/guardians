@@ -2852,6 +2852,7 @@ static DWORD WINAPI status_thread(LPVOID) {
              (long long)g_live[C_RESOURCE],
              (long long)g_made[C_RESOURCE], (long long)g_live[C_VIEW], (long long)g_live[C_SHADER], (long long)g_live[C_STATE]);
         drop_status();
+        if (g_uav_lost) { hlog("own: compute outputs left out for want of a view: %llu in the last 10 s", (unsigned long long)g_uav_lost); g_uav_lost = 0; }
         {
             static int64_t last;
             int64_t now = g_probe_faults;

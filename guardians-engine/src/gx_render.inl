@@ -1585,7 +1585,6 @@ struct GpuView {
 static const UINT N_GDS = 32;
 static ID3D12Resource *g_gds;
 static D3D12_RESOURCE_STATES g_gds_state;
-static uint32_t g_gds_desc = ~0u;                // N_GDS CPU descriptors for the counted views
 static bool gds_ready() {
     if (g_gds) return true;
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
@@ -2574,6 +2573,33 @@ static void cb_log(const StageState &st) {
              g ? (int)g->gpu_written : -1, g ? (int)g->shared : -1);
     }
 }
+static uint64_t g_uav_lost;                       // compute outputs at an offset without a view: their writes were left out (the status line)
+// A small structured buffer's copy in the upload ring, starting on a multiple of its record size: D3D12 views count from the
+// ring's start in whole records. The copies used to start on multiples of 256 only, and a view whose copy did not happen
+// to fall on a whole record was left out: the shader read an empty buffer in all but one frame in E / gcd(E, 256). The list
+// of the lights that cast shadows (t34 of the lit pixel shaders, records of 144 bytes) was there one frame in nine: what
+// those lights light - an ice wall, doors, rocks - was black and flashed lit for single frames (2026-12-12).
+// GUARDIANS_SRV_RECORDS=0: as before.
+static bool srv_record_copy_on() {
+    static int on = -1;
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_SRV_RECORDS", v, sizeof v) && v[0] == '0'); }
+    return on == 1;
+}
+static uint64_t srv_record_copy(GxResource *r, uint64_t elem) {
+    uint64_t key = fnv(fnv(fnv(0x7265636f72640001ull, &r, 8), &elem, 8), &r->version, 4), o = 0;
+    if (g_snap_cache.find(key, &o)) return o;
+    uint64_t n = r->bd.ByteWidth;
+    o = (ring_alloc(n + elem, 256) + elem - 1) / elem * elem;
+    if (!safe_copy(G.ring_cpu + o, res_cpu(r), n)) {     // (memory that ends early: what is there, zeros after it)
+        uint64_t ok = readable_prefix(res_cpu(r), n);
+        memcpy(G.ring_cpu + o, res_cpu(r), ok);
+        memset(G.ring_cpu + o + ok, 0, n - ok);
+    }
+    g_snap_cache.put(key, o);
+    G.snapshots++;
+    G.snap_bytes += n;
+    return o;
+}
 static GxShader *g_cb_shader;                       // the stage's shader (set by stage_tables for the census)
 static UINT g_cb_slot;
 static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base, GxView **uavs,
@@ -2675,10 +2701,15 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
         if (v && v->res && v->res->dim == 1 && (!v->res->g || !v->res->g->gpu_written) && v->res->bd.ByteWidth <= SNAPSHOT_MAX) {
             // a small CPU-written buffer: an SRV on this draw's copy in the upload ring
             D3D12_GPU_VIRTUAL_ADDRESS va; uint64_t n;
+            D3D12_SHADER_RESOURCE_VIEW_DESC d = srv_desc_of(v, NULL);
+            uint64_t elem = d.Buffer.StructureByteStride ? d.Buffer.StructureByteStride : 4;
+            if (d.Format != DXGI_FORMAT_UNKNOWN && d.Format != DXGI_FORMAT_R32_TYPELESS) { UINT bpe, blk; fmt_info(d.Format, &bpe, &blk); elem = bpe; }
+            if (256 % elem && srv_record_copy_on()) {   // records whose size does not divide 256: a copy that starts on one
+                d.Buffer.FirstElement += srv_record_copy(v->res, elem) / elem;
+                l->MkSrv(G.ring, &d, dst);
+                continue;
+            }
             if (buffer_address(l, v->res, 0, 0, &va, &n, D3D12_RESOURCE_STATE_GENERIC_READ)) {
-                D3D12_SHADER_RESOURCE_VIEW_DESC d = srv_desc_of(v, NULL);
-                uint64_t elem = d.Buffer.StructureByteStride ? d.Buffer.StructureByteStride : 4;
-                if (d.Format != DXGI_FORMAT_UNKNOWN && d.Format != DXGI_FORMAT_R32_TYPELESS) { UINT bpe, blk; fmt_info(d.Format, &bpe, &blk); elem = bpe; }
                 // the copy starts at ring offset (va - ring base): express FirstElement in elements from the ring start
                 uint64_t off = va - G.ring_gpu;
                 if (off % elem == 0) {
@@ -2763,41 +2794,40 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
                         if (d.Buffer.FirstElement >= total) ok = false;
                         else if (d.Buffer.FirstElement + d.Buffer.NumElements > total) d.Buffer.NumElements = (UINT)(total - d.Buffer.FirstElement);
                     }
-                    static uint32_t offd = ~0u;
-                    if (offd == ~0u) offd = desc_alloc(G.free_view, G.next_view, N_UAV);
-                    if (ok && offd != ~0u) {
+                    if (ok) {
+                        // The view goes straight into the table. (It was made in a scratch slot first: one slot was taken
+                        // for all 8 outputs, so u1-u7 were written over other views' descriptors, and while no slot had
+                        // been freed yet - a level load - none was taken and the outputs were left out.)
+                        ID3D12Resource *counter = NULL;
                         if (st.shader && (st.shader->counter_uavs >> i & 1) && i < N_GDS && gds_ready()) {
                             gds_barrier(l, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                             d.Buffer.CounterOffsetInBytes = (UINT64)i * 4096;
-                            src = heap_cpu(G.cpu_view, G.inc_view, offd + i);
-                            G.d3d->CreateUnorderedAccessView(v->res->g->r, g_gds, &d, src);
-                        } else {
-                            src = heap_cpu(G.cpu_view, G.inc_view, offd + i);
-                            G.d3d->CreateUnorderedAccessView(v->res->g->r, NULL, &d, src);
+                            counter = g_gds;
                         }
+                        l->MkUav(v->res->g->r, counter, &d, dst);
+                        continue;
                     } else {
-                        static volatile int32_t lw;
-                        if (__atomic_add_fetch(&lw, 1, __ATOMIC_RELAXED) <= 8)
-                            hlog("own: compute UAV u%u at byte offset %u: no view (element %llu bytes, raw %d) - its writes left out", i, uoff,
-                                 (unsigned long long)elem, (int)raw);
+                        g_uav_lost++;
+                        static int lw;
+                        if (lw++ < 12)
+                            hlog("own: compute UAV u%u at byte offset %u: no view (element %llu bytes, raw %d) - its writes left out; CS %016llx, buffer %p at %llx (%u B, bind %#x misc %#x), "
+                                 "view first %u count %u", i, uoff, (unsigned long long)elem, (int)raw, st.shader ? (unsigned long long)st.shader->hash : 0ull, (void *)v->res,
+                                 (unsigned long long)v->res->addr, v->res->bd.ByteWidth, v->res->bd.BindFlags, v->res->bd.MiscFlags, (unsigned)gvo->ud.Buffer.FirstElement, gvo->ud.Buffer.NumElements);
                         l->CopyDesc(dst, G.null_uav);
                         continue;
                     }
                 } else if (st.shader && (st.shader->counter_uavs >> i & 1) && i < N_GDS && gds_ready()) {
                     const GpuView *gv = (const GpuView *)v->gpu;
                     if (gv && gv->ud.ViewDimension == D3D12_UAV_DIMENSION_BUFFER && gv->ud.Buffer.StructureByteStride) {
-                        if (g_gds_desc == ~0u) g_gds_desc = desc_alloc(G.free_view, G.next_view, N_GDS);
-                        if (g_gds_desc != ~0u) {
-                            gds_barrier(l, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                            D3D12_UNORDERED_ACCESS_VIEW_DESC d = gv->ud;
-                            d.Buffer.CounterOffsetInBytes = (UINT64)i * 4096;
-                            src = heap_cpu(G.cpu_view, G.inc_view, g_gds_desc + i);
-                            G.d3d->CreateUnorderedAccessView(v->res->g->r, g_gds, &d, src);
-                            static volatile int32_t lg;
-                            if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 8)
-                                hlog("own: shader %016llx counts on u%u: GDS counter %u on its view (stride %u, %u elements)",
-                                     (unsigned long long)st.shader->hash, i, i, d.Buffer.StructureByteStride, d.Buffer.NumElements);
-                        }
+                        gds_barrier(l, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC d = gv->ud;
+                        d.Buffer.CounterOffsetInBytes = (UINT64)i * 4096;
+                        l->MkUav(v->res->g->r, g_gds, &d, dst);
+                        static volatile int32_t lg;
+                        if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 8)
+                            hlog("own: shader %016llx counts on u%u: GDS counter %u on its view (stride %u, %u elements)",
+                                 (unsigned long long)st.shader->hash, i, i, d.Buffer.StructureByteStride, d.Buffer.NumElements);
+                        continue;
                     } else {
                         static volatile int32_t n;
                         if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 8)
