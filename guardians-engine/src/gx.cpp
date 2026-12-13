@@ -1689,11 +1689,14 @@ static void STDMETHODCALLTYPE ctx_cs_user_data(GxContext *c, UINT start, UINT n,
 // | index count (high 32 bits), r8 = base vertex; r9 is not an argument.
 // Read as D3D11's (count, start, base), the title drew its meshes with count = start, so most draws had no
 // indices at all and the rest drew the wrong ranges, and the base vertex came from leftover r9 contents.
-// The same pairing (the later parameter in the low half) for the instanced draws, with the instance count last:
-// DrawInstanced (0x1fece0 records rdx's low half, r8's two halves and r9d): rdx = vertex count, r8 = start instance
-// (low) | start vertex (high), r9 = instance count (the title's UI quads: rdx 4, r9 1 / 4 / 5 / 10 / 15 / 16).
-// DrawIndexedInstanced (0x1fee40 records both halves of rdx and of r8, and r9d): rdx = start index | index count,
-// r8 = start instance | base vertex, r9 = instance count (by the same pattern; its first calls are logged).
+// DrawInstanced: rdx = vertex count, r8 = start vertex (low) | start instance (high), r9 = instance count. The high half
+// was taken for the start vertex at first, by analogy. It is the start instance: the GPU particles are drawn as 4-vertex
+// quads with it, and in 1.2 million such draws it was always inside the batch (first particle, count) that the particles'
+// update shader had been given for that emitter. Read the other way round every emitter drew the particles from 0 on -
+// other effects' - at its own place: red and orange sheets over the whole screen from the gun's small vents.
+// GUARDIANS_INST_HIGH=0 (test): as it was.
+// DrawIndexedInstanced: rdx = start index | index count, r8 = start instance | base vertex, r9 = instance count. Which half
+// of r8 is which is NOT proven: both were 0 in all of 131,000 calls of a replay. Calls that use one are logged.
 static void STDMETHODCALLTYPE ctx_draw(GxContext *c, UINT n, UINT start) {
     if (dump_capturing()) {
         uint64_t ra = (uint64_t)__builtin_return_address(0);
@@ -1713,13 +1716,16 @@ static void STDMETHODCALLTYPE ctx_draw_indexed(GxContext *c, uint64_t packed, ui
 }
 static void log_draw_registers(GxContext *c, const char *what, uint64_t rdx, uint64_t r8, uint64_t r9) {
     static volatile int32_t n;
-    if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 12)
+    if (r8 && __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 12)
         hlog("own: %s registers: rdx %016llx r8 %016llx r9 %016llx%s", what, (unsigned long long)rdx, (unsigned long long)r8,
              (unsigned long long)r9, c->deferred ? " (deferred)" : "");
 }
 static void STDMETHODCALLTYPE ctx_draw_instanced(GxContext *c, uint64_t rdx, uint64_t r8, uint64_t r9) {
     g_draw_ra_now = (uint64_t)__builtin_return_address(0);
-    rd_draw(c, DK_INSTANCED, (UINT)rdx, (UINT)r9, (UINT)(r8 >> 32), (INT)(uint32_t)r8, 0);
+    static int high_is_instance = -1;
+    if (high_is_instance < 0) { char v[8]; high_is_instance = env_get("GUARDIANS_INST_HIGH", v, sizeof v) && v[0] == '0' ? 0 : 1; }
+    UINT hi = (UINT)(r8 >> 32), lo = (UINT)r8;
+    rd_draw(c, DK_INSTANCED, (UINT)rdx, (UINT)r9, high_is_instance ? lo : hi, (INT)(high_is_instance ? hi : lo), 0);
 }
 static void STDMETHODCALLTYPE ctx_draw_indexed_instanced(GxContext *c, uint64_t rdx, uint64_t r8, uint64_t r9) {
     log_draw_registers(c, "DrawIndexedInstanced", rdx, r8, r9);
