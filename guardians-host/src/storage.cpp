@@ -341,10 +341,28 @@ static HRESULT STDMETHODCALLTYPE c_get(void *s, void *names, void **op) {
     wrelease(m);
     return S_OK;
 }
-// IConnectedStorageContainer2 {af964b72}: 0 SubmitUpdatesAsync(writes, deletes, display name, &action) (the game's
-// saves use this one; the display name only shows in the console's storage manager)
+// IConnectedStorageContainer2 {af964b72}: 0 SubmitUpdatesAsync(writes, deletes, display name, &action). The game's saves use
+// this one, and the display name matters: it is a piece of JSON (mission, difficulty, ...) that the game reads back from the
+// container list to fill in Resume and Load. Without it every save was "No save game found". Kept in the container's folder.
+static const wchar_t *const DISPLAY_FILE = L".displayname";      // UTF-16; not a blob (the listing leaves it out)
+static std::wstring display_name(const std::wstring &dir, const std::wstring &name) {
+    std::vector<uint8_t> d;
+    if (!read_file(dir + DISPLAY_FILE, d) || d.size() < 2) return name;
+    return std::wstring((const wchar_t *)d.data(), d.size() / 2);
+}
 static WIfaceDesc d_cont2 = {"IConnectedStorageContainer2", wguid("af964b72-ec65-46de-935c-845ad0194f0d"), 1};
-static HRESULT STDMETHODCALLTYPE c_submit2(void *s, void *writes, void *deletes, HSTRING, void **action) { return c_submit(s, writes, deletes, action); }
+static HRESULT STDMETHODCALLTYPE c_submit2(void *s, void *writes, void *deletes, HSTRING display, void **action) {
+    std::lock_guard<std::recursive_mutex> g(g_lock);
+    HRESULT hr = c_submit(s, writes, deletes, action);
+    std::wstring d = hs_str(display);
+    if (SUCCEEDED(hr) && !d.empty()) {
+        Container *c = wobj<Container>(s);
+        std::wstring to = cont_dir(c) + DISPLAY_FILE, tmp = to + L".writing";
+        bool ok = write_file(tmp, (const uint8_t *)d.data(), (uint32_t)(d.size() * 2)) && MoveFileExW(tmp.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING);
+        hlog("storage: %s: display name %s: %s", narrow(c->name).c_str(), ok ? "kept" : "NOT kept", narrow(d).c_str());
+    }
+    return hr;
+}
 static HRESULT STDMETHODCALLTYPE c_props(void *, void *, void **action) {
     hlog("storage: property-set updates are not kept");
     if (action) *action = wdefault(make_async_action(S_OK, "connected storage property sets"));
@@ -352,11 +370,11 @@ static HRESULT STDMETHODCALLTYPE c_props(void *, void *, void **action) {
 }
 
 // ContainerInfo2 list (the query's result)
-struct Info { std::wstring name; uint64_t size; int64_t modified; };
+struct Info { std::wstring name, display; uint64_t size; int64_t modified; };
 struct InfoVec : WObject { std::vector<Info> items; };
 struct CI2 { HSTRING name; uint64_t size; HSTRING display; int64_t modified; boolean needs_sync; };
 static WIfaceDesc d_iv = {"IVectorView<ContainerInfo2>", piid(sig_vector_view(SIG_CI2)), 4};
-static void ci2_out(const Info &i, CI2 *o) { *o = CI2{hs_make(i.name.c_str()), i.size, hs_make(i.name.c_str()), i.modified, 0}; }
+static void ci2_out(const Info &i, CI2 *o) { *o = CI2{hs_make(i.name.c_str()), i.size, hs_make(i.display.c_str()), i.modified, 0}; }
 static HRESULT STDMETHODCALLTYPE iv_at(void *s, uint32_t i, CI2 *o) {
     InfoVec *v = wobj<InfoVec>(s);
     if (!o) return E_POINTER;
@@ -384,11 +402,11 @@ static std::vector<Info> list_containers(Query *q) {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
         std::wstring name = from_disk(fd.cFileName);
         if (name.compare(0, q->prefix.size(), q->prefix)) continue;
-        Info i{name, 0, ((int64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime};
+        Info i{name, display_name(q->space->dir + fd.cFileName + L"\\", name), 0, ((int64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime};
         WIN32_FIND_DATAW bd;
         HANDLE hb = FindFirstFileW((q->space->dir + fd.cFileName + L"\\*").c_str(), &bd);
         if (hb != INVALID_HANDLE_VALUE) {
-            do if (!(bd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) i.size += ((uint64_t)bd.nFileSizeHigh << 32) | bd.nFileSizeLow;
+            do if (!(bd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && bd.cFileName[0] != L'.') i.size += ((uint64_t)bd.nFileSizeHigh << 32) | bd.nFileSizeLow;
             while (FindNextFileW(hb, &bd));
             FindClose(hb);
         }
@@ -405,6 +423,9 @@ static HRESULT STDMETHODCALLTYPE q_get(void *s, uint32_t start, uint32_t max, vo
     v->class_name = L"Windows.Foundation.Collections.IVectorView`1";
     v->any_iid = true;
     for (uint32_t i = start; i < all.size() && (max == 0 || v->items.size() < max); i++) v->items.push_back(all[i]);
+    std::string names;
+    for (auto &i : v->items) names += " " + narrow(i.name) + " (" + std::to_string(i.size) + " B)";
+    hlog("storage: containers \"%s*\" asked for (from %u, at most %u): %zu of %zu:%s", narrow(wobj<Query>(s)->prefix).c_str(), start, max, v->items.size(), all.size(), names.c_str());
     wadd(v, d_iv);
     *op = wdefault(make_async_op(piid(sig_async_op(sig_vector_view(SIG_CI2))), ELEM_OBJECT, (uint64_t)wdefault(v), S_OK, "container query"));
     wrelease(v);
@@ -415,6 +436,7 @@ static HRESULT STDMETHODCALLTYPE q_count(void *s, void **op) {
     if (!op) return E_POINTER;
     std::lock_guard<std::recursive_mutex> g(g_lock);
     uint32_t n = (uint32_t)list_containers(wobj<Query>(s)).size();
+    hlog("storage: containers \"%s*\" counted: %u", narrow(wobj<Query>(s)->prefix).c_str(), n);
     *op = wdefault(make_async_op(piid(sig_async_op("u4")), ELEM_U4, n, S_OK, "container count"));
     return S_OK;
 }
