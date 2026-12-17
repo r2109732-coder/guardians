@@ -123,6 +123,7 @@ struct GxResource : GxObj {
     struct PreMake *pre;                // its D3D12 resource, being made ahead on a thread (gx_render.inl pm_*)
     float min_lod;                      // SetResourceMinLOD: its views sample no finer mip (the game's texture streaming)
     uint64_t made_ra;                   // (diagnostic) where the game made it
+    uint32_t htile_value;               // htile_srv: 0 not looked at yet, 1 not an HTILE, else the value it reads as
     uint8_t watch;                      // (diagnostic, GUARDIANS_WATCH_BUFFERS) 1 watched, 2 drawn
     double made_t;                      // (diagnostic) when it was made (watched ones)
     bool own_shared;                    // draw-argument buffer: cpu is VirtualAlloc'd memory the GPU uses too (args_shared_on)
@@ -276,6 +277,7 @@ static void obj_free(GxObj *o);
 static void obj_die(GxObj *o);
 struct GxResource;
 static void at_freed(GxResource *r);   // gx_argtrace.inl
+static void fw_freed(GxResource *r);   // gx_fillwatch.inl
 static ULONG STDMETHODCALLTYPE obj_release(GxObj *o) {
     int64_t r = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     if (r == 0) obj_die(o);
@@ -321,7 +323,7 @@ static void obj_free(GxObj *o) {
     switch (cls) {
     case C_RESOURCE: {
         GxResource *r = (GxResource *)o;
-        at_freed(r); addr_index_remove(r); pm_drop(r);
+        at_freed(r); fw_freed(r); addr_index_remove(r); pm_drop(r);
         res_gpu_free(r);                          // (a shared argument buffer's memory goes with its D3D12 side, once the GPU is past it)
         if (r->cpu) { if (r->own_shared) VirtualFree(r->cpu, 0, MEM_RELEASE); else _aligned_free(r->cpu); }
         delete r;
@@ -734,6 +736,18 @@ static HRESULT STDMETHODCALLTYPE dev_create_placement_tex2d(GxDevice *d, const D
     GxResource *r = new_resource(d, 3);
     r->t2 = *desc;
     r->tile = tile; r->pitch = pitch; r->addr = (uint64_t)addr;
+    if (watch_addr(r)) {   // GUARDIANS_WATCH_ADDR: the game code that made it (return addresses in the game image on this stack)
+        char chain[600] = "";
+        int m = 0, found = 0;
+        const uint64_t *sp = (const uint64_t *)__builtin_frame_address(0);
+        for (int i = 0; i < 4096 && found < 16; i++) {
+            if (!readable(sp + i, 8)) break;
+            uint64_t v = sp[i];
+            if (v >= 0x140000000ull && v < 0x146639000ull) { m += snprintf(chain + m, sizeof chain - m, " game+%llx", (unsigned long long)(v - 0x140000000ull)); found++; }
+        }
+        hlog("own: watch addr %llx: placement texture %p made (%ux%u, format %u, bind 0x%x, tile %u) from game+%llx; stack:%s", (unsigned long long)r->addr, (void *)r,
+             desc->Width, desc->Height, (unsigned)desc->Format, desc->BindFlags, tile, (unsigned long long)((uint64_t)__builtin_return_address(0) - 0x140000000ull), chain);
+    }
     res_publish(r);
     pm_queue(r);
     watch_overlap(r, "placement texture");
@@ -754,6 +768,36 @@ static HRESULT STDMETHODCALLTYPE dev_create_placement_tex3d(GxDevice *d, const D
     return S_OK;
 }
 // (desc, tile mode, pitch, plane addresses: color or depth, then the metadata / stencil planes, out)
+// The HTILE of a depth target the title places (its plane 1, just below the depth data): the console's depth hardware keeps
+// there, per 8x8 tile, whether the tile is cleared, compressed or expanded (ZMask, bits 0-3), and the game reads it -
+// its depth downsample (HemiSSAO's AoPrepareDepthBuffers1CS_Scorpio, CS 5d665da8, the One X path) takes ZMask 0 as "cleared:
+// use the clear depth" and reads the depth itself only for 15, "expanded". The game writes it as "cleared" (0x3f0) with each
+// depth clear, and on the console the depth hardware then marks each tile it draws into; nothing does that here, so every
+// tile read as cleared forever: the half-resolution depth and its smaller levels were 0 everywhere - the water took itself
+// for bottomless and drew its deep color (the black ice in mission 1), and whatever else reads them got no depth. Our
+// depth buffers are never compressed (cleared tiles hold the clear depth), so every tile is "expanded": the HTILE ranges
+// are noted here, and shaders that read one get a buffer that says so (htile_srv; the values AMD's own drivers use for an
+// uncompressed HTILE: Z only 0xfffc000f, with stencil 0xfffff3ff). GUARDIANS_HTILE=0: the game's HTILE as it is (test).
+static void htile_expand(GxResource *r) {
+    static int on = -1;
+    if (on < 0) { char v[8] = {}; on = !(env_get("GUARDIANS_HTILE", v, sizeof v) && v[0] == '0'); if (!on) hlog("own: GUARDIANS_HTILE=0: depth targets' HTILE left as it is"); }
+    const D3D11_TEXTURE2D_DESC &t = r->t2;
+    if (!on || !(t.BindFlags & D3D11_BIND_DEPTH_STENCIL) || !r->planes[1] || !r->planes[0]) return;
+    UINT f = (UINT)t.Format;
+    bool stencil = f == 19 || f == 20 || f == 44 || f == 45;
+    if (!stencil && f != 39 && f != 40 && f != 53 && f != 55) return;
+    uint64_t need = (uint64_t)((t.Width + 7) / 8) * ((t.Height + 7) / 8) * 4ull;
+    uint64_t gap = r->planes[0] > r->planes[1] ? r->planes[0] - r->planes[1] : 0;
+    // the HTILE runs up to the depth data when that comes right after it; else its own size, padded to whole 64 KiB
+    uint64_t n = gap >= need && gap <= ((need + 65535) & ~65535ull) * 2 ? gap : (need + 65535) & ~65535ull;
+    if (gap && n > gap) n = gap;                 // never into the depth data
+    uint32_t v = stencil ? 0xfffff3ffu : 0xfffc000fu;
+    htile_note(r->planes[1], n, v);
+    static volatile int32_t lg;
+    if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 8)
+        hlog("own: HTILE of depth target %p (%ux%u, format %u) at %llx, %llu B: shaders read it as every tile expanded (%08x)", (void *)r, t.Width, t.Height, f,
+             (unsigned long long)r->planes[1], (unsigned long long)n, v);
+}
 static HRESULT STDMETHODCALLTYPE dev_create_placement_renderable(GxDevice *d, const D3D11_TEXTURE2D_DESC *desc, UINT tile, UINT pitch, const uint64_t *planes, void **out) {
     if (!desc || !planes) return E_INVALIDARG;
     GxResource *r = new_resource(d, 3);
@@ -761,6 +805,20 @@ static HRESULT STDMETHODCALLTYPE dev_create_placement_renderable(GxDevice *d, co
     r->tile = tile; r->pitch = pitch;
     if (readable(planes, 24)) { r->planes[0] = planes[0]; r->planes[1] = planes[1]; r->planes[2] = planes[2]; }
     r->addr = r->planes[0];
+    if (watch_addr(r)) {   // GUARDIANS_WATCH_ADDR: the game code that made it (return addresses in the game image on this stack)
+        char chain[600] = "";
+        int m = 0, found = 0;
+        const uint64_t *sp = (const uint64_t *)__builtin_frame_address(0);
+        for (int i = 0; i < 4096 && found < 16; i++) {
+            if (!readable(sp + i, 8)) break;
+            uint64_t v = sp[i];
+            if (v >= 0x140000000ull && v < 0x146639000ull) { m += snprintf(chain + m, sizeof chain - m, " game+%llx", (unsigned long long)(v - 0x140000000ull)); found++; }
+        }
+        hlog("own: watch addr %llx: renderable %p made (%ux%u, format %u, bind 0x%x, misc 0x%x, tile %u, planes %llx %llx %llx) from game+%llx; stack:%s", (unsigned long long)r->addr,
+             (void *)r, desc->Width, desc->Height, (unsigned)desc->Format, desc->BindFlags, desc->MiscFlags, tile, (unsigned long long)r->planes[0], (unsigned long long)r->planes[1],
+             (unsigned long long)r->planes[2], (unsigned long long)((uint64_t)__builtin_return_address(0) - 0x140000000ull), chain);
+    }
+    htile_expand(r);
     res_publish(r);
     pm_queue(r);
     watch_overlap(r, "placement renderable");
@@ -1138,8 +1196,35 @@ static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T
 }
 static HRESULT STDMETHODCALLTYPE dev_create_vs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 12, c, n, out); }
 static HRESULT STDMETHODCALLTYPE dev_create_gs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 13, c, n, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *, const void *, SIZE_T, const void *, UINT, const UINT *, UINT, UINT, void *, void **out) {
+static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *, const void *code, SIZE_T len, const void *decl, UINT ndecl, const UINT *strides, UINT nstrides,
+                                                 UINT rast, void *, void **out) {
     if (out) *out = NULL;
+    {   // GUARDIANS_GS_SO_LOG=1 (diagnostic): each one asked for - its stream-output layout, the caller, the bytecode (data\logs\gsso-N.dxbc)
+        static int on = -1;
+        if (on < 0) { char v[8] = {}; on = env_get("GUARDIANS_GS_SO_LOG", v, sizeof v) && v[0] == '1'; }
+        static volatile int32_t n;
+        int32_t k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+        if (on && k <= 64) {
+            uint64_t ra = (uint64_t)__builtin_return_address(0);
+            char d[600] = "";
+            int m = 0;
+            const D3D11_SO_DECLARATION_ENTRY *e = (const D3D11_SO_DECLARATION_ENTRY *)decl;
+            for (UINT i = 0; e && i < ndecl && i < 16 && m < 560; i++)
+                m += snprintf(d + m, sizeof d - m, " [s%u %s%u c%u+%u slot %u]", e[i].Stream, e[i].SemanticName && readable(e[i].SemanticName, 1) ? e[i].SemanticName : "(none)",
+                              e[i].SemanticIndex, (unsigned)e[i].StartComponent, (unsigned)e[i].ComponentCount, (unsigned)e[i].OutputSlot);
+            hlog("own: gs-so %d: %zu bytes, %u outputs, %u strides (first %u), rasterized stream %u, from game+%llx:%s", (int)k, (size_t)len, ndecl, nstrides,
+                 strides && nstrides ? strides[0] : 0u, rast, (unsigned long long)(ra >= 0x140000000ull && ra < 0x146639000ull ? ra - 0x140000000ull : ra), d);
+            wchar_t path[MAX_PATH + 64];
+            swprintf(path, sizeof path / sizeof *path, L"%lsdata\\logs\\gsso-%d.dxbc", g_dir, (int)k);
+            FILE *f = code && len && readable(code, len) ? _wfopen(path, L"wb") : NULL;
+            if (f) { fwrite(code, 1, len, f); fclose(f); }
+        }
+    }
+    {   // GUARDIANS_GS_SO_FAKE=1 (test): made as a plain geometry shader, its stream output ignored (does the game then run what needs it?)
+        static int fake = -1;
+        if (fake < 0) { char v[8] = {}; fake = env_get("GUARDIANS_GS_SO_FAKE", v, sizeof v) && v[0] == '1'; if (fake) hlog("own: GUARDIANS_GS_SO_FAKE=1 (test)"); }
+        if (fake && code && len) return make_shader(NULL, 13, code, len, out);
+    }
     return E_NOTIMPL;                   // the game then draws those meshes the normal way (never used in mission 1)
 }
 static HRESULT STDMETHODCALLTYPE dev_create_ps(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 15, c, n, out); }

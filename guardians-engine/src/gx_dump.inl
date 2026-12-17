@@ -160,6 +160,8 @@ static void dump_draw_end(DList *l, int q) {
     l->ResolveQueryData(g_dq_heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, q, 1, g_dq_rb, (UINT64)q * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS));
 }
 static void dump_draws_log() {
+    dump_vb_gpu_log();
+    dump_tex_gpu_log();
     if (g_dq.empty() || !g_dq_rb) return;
     D3D12_QUERY_DATA_PIPELINE_STATISTICS *st = NULL;
     D3D12_RANGE rr = {0, g_dq.size() * sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS)};

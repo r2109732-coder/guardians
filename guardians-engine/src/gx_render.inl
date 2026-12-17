@@ -99,6 +99,7 @@ struct GpuRes {
     // e.g. the shadow maps) share one D3D12 resource: what one writes the other reads.
     int refs = 1;
     uint64_t alias_addr = 0;
+    uint64_t alias_epoch = 0;                  // alias_sync: the newest write over its memory that its contents have
     // Large buffers the CPU rewrites in place (the title writes title memory directly, no Map): a hash of their bytes
     // at upload; checked at most once a frame when the buffer is used (every 30th frame once it has stayed the same
     // 30 checks), uploaded again when it changed. Stale skinning / light data drew inf / NaN pixels (the Pelican).
@@ -1006,6 +1007,30 @@ static bool res_d3d_desc(GxResource *r, D3D12_RESOURCE_DESC *pd, D3D12_CLEAR_VAL
     *init = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_COMMON;
     return true;
 }
+// GUARDIANS_WATCH_ADDR=<hex>,<hex>,... (diagnostic): resources at those title addresses - when their GPU side is made
+// (and whether it shares an older one's) and each kind of GPU write to them ("own: watch addr" lines)
+static bool watch_addr(const GxResource *r) {
+    static std::vector<uint64_t> want;
+    static int init = 0;
+    if (!init) {
+        init = 1;
+        char v[512] = {};
+        if (env_get("GUARDIANS_WATCH_ADDR", v, sizeof v))
+            for (char *t = strtok(v, ","); t; t = strtok(NULL, ",")) want.push_back(strtoull(t, NULL, 16));
+    }
+    if (want.empty() || !r || !r->addr) return false;
+    for (uint64_t a : want) if (r->addr == a) return true;
+    return false;
+}
+static void watch_write(const GxResource *r, const char *how, uint64_t sh1, uint64_t sh2) {
+    if (!watch_addr(r)) return;
+    static std::unordered_map<std::string, int> seen;
+    char key[160];
+    snprintf(key, sizeof key, "%p %s %016llx %016llx", (void *)r, how, (unsigned long long)sh1, (unsigned long long)sh2);
+    if (seen[key]++ >= 3) return;
+    hlog("own: watch addr %llx: %p (GPU side %p, resource %p) written by %s (shaders %016llx %016llx), frame %llu", (unsigned long long)r->addr, (void *)r, (void *)r->g,
+         r->g ? (void *)r->g->r : NULL, how, (unsigned long long)sh1, (unsigned long long)sh2, (unsigned long long)G.frames);
+}
 static GpuRes *res_gpu(GxResource *r) {
     if (r->g && r->g->r) return r->g;
     if (!r->g) r->g = new GpuRes();
@@ -1047,6 +1072,14 @@ static GpuRes *res_gpu(GxResource *r) {
             if (fmt_typeless(fmt) == (DXGI_FORMAT)fmt) pcv = NULL; else pcv = &cv;
         }
         g->subs = d.MipLevels * (r->dim == 4 ? 1 : d.DepthOrArraySize);
+    }
+    if (watch_addr(r)) {
+        auto it = g_alias.find(r->addr);
+        D3D12_RESOURCE_DESC od = it != g_alias.end() && it->second != g && it->second->r ? it->second->r->GetDesc() : D3D12_RESOURCE_DESC{};
+        hlog("own: watch addr %llx: %p gets its GPU side: dim %u %llux%u x%u, %u mips, format %u, flags %x (bind 0x%x, usage %u, tile %u); before over that memory: %s %p (%llux%u x%u, %u mips, format %u, flags %x)",
+             (unsigned long long)r->addr, (void *)r, (unsigned)d.Dimension, (unsigned long long)d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, (unsigned)d.Format,
+             (unsigned)d.Flags, bind, r->dim == 3 ? (unsigned)r->t2.Usage : 0u, r->tile, od.Width ? "GPU side" : "none", od.Width ? (void *)it->second : NULL,
+             (unsigned long long)od.Width, od.Height, od.DepthOrArraySize, od.MipLevels, (unsigned)od.Format, (unsigned)od.Flags);
     }
     if (r->dim >= 2 && r->addr) {                // an alias of a texture made before over the same memory: share it
         auto it = g_alias.find(r->addr);
@@ -1397,11 +1430,79 @@ static void res_upload(DList *l, GxResource *r) {
     }
     if (g_reupload > 0 && g->buffer) g_uploaded_big.push_back(r);
 }
+// Textures the title makes over the same memory that cannot share one D3D12 resource keep each other's contents up to
+// date (2026-12-16). The half-resolution depth (1920x1080 R32 at title memory 12c870000) is a depth target the game
+// samples and, over the same memory, the UAV its compute (CS 5d665da8) writes the downsampled depth through: one
+// memory on the console, but D3D12 has no resource that is both a depth target and a UAV, so res_gpu made two and the
+// water read only the depth target's clear (0, infinitely far in reversed Z: the water took itself for bottomless and
+// drew its deep color, black - the frozen pool in mission 1). Now each GPU write over a title address notes its
+// resource (alias_wrote), and a resource over that address used afterwards gets the newest one's contents first
+// (alias_sync: a copy, when the two are the same size and format family). GUARDIANS_ALIAS_SYNC=0: as before.
+struct AliasLast { GpuRes *g; uint64_t epoch; };
+static std::unordered_map<uint64_t, AliasLast> g_alias_last;      // title address -> the resource written there last
+static uint64_t g_alias_epoch;
+static int64_t g_alias_copies, g_alias_skipped;
+static bool alias_sync_on() {
+    static int on = -1;
+    if (on < 0) { char v[8] = {}; on = !(env_get("GUARDIANS_ALIAS_SYNC", v, sizeof v) && v[0] == '0'); if (!on) hlog("own: GUARDIANS_ALIAS_SYNC=0: aliased textures keep separate contents"); }
+    return on > 0;
+}
+static void alias_wrote(GxResource *r) {
+    if (!r || r->dim != 3 || !r->addr || !r->g || !r->g->r || !alias_sync_on()) return;
+    AliasLast &a = g_alias_last[r->addr];
+    a.g = r->g;
+    a.epoch = ++g_alias_epoch;
+    r->g->alias_epoch = a.epoch;
+}
+static void alias_sync(DList *l, GxResource *r) {
+    if (!r || r->dim != 3 || !r->addr || g_alias_last.empty() || !g_alias_last.count(r->addr)) return;
+    if (!r->g || !r->g->r) res_gpu(r);              // (its GPU side made now, so the copy comes before any upload)
+    if (!r->g || !r->g->r) return;
+    auto it = g_alias_last.find(r->addr);
+    if (it == g_alias_last.end()) return;
+    AliasLast &a = it->second;
+    if (a.g == r->g || !a.g->r || r->g->alias_epoch >= a.epoch) return;
+    D3D12_RESOURCE_DESC sd = a.g->r->GetDesc(), dd = r->g->r->GetDesc();
+    bool depth = ((sd.Flags | dd.Flags) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
+    bool fam = sd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && dd.Dimension == sd.Dimension && fmt_typeless(sd.Format) == fmt_typeless(dd.Format) &&
+               sd.SampleDesc.Count == dd.SampleDesc.Count && sd.DepthOrArraySize == dd.DepthOrArraySize;
+    bool whole = fam && sd.Width == dd.Width && sd.Height == dd.Height && sd.MipLevels == dd.MipLevels;
+    bool part = fam && !depth && sd.MipLevels == 1 && dd.MipLevels == 1 && sd.DepthOrArraySize == 1;
+    r->g->alias_epoch = a.epoch;                   // (looked at once per write, copied or not)
+    if (!whole && !part) {
+        if (g_alias_skipped++ < 12)
+            hlog("own: alias sync at %llx: %llux%u format %u (flags %x) not copied from %llux%u format %u (flags %x): not alike", (unsigned long long)r->addr,
+                 (unsigned long long)dd.Width, dd.Height, (unsigned)dd.Format, (unsigned)dd.Flags, (unsigned long long)sd.Width, sd.Height, (unsigned)sd.Format, (unsigned)sd.Flags);
+        return;
+    }
+    res_barrier(l, a.g, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    res_barrier(l, r->g, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (whole) l->CopyResource(r->g->r, a.g->r);
+    else {
+        D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
+        dl.pResource = r->g->r; dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dl.SubresourceIndex = 0;
+        sl.pResource = a.g->r; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sl.SubresourceIndex = 0;
+        D3D12_BOX box = {0, 0, 0, (UINT)(sd.Width < dd.Width ? sd.Width : dd.Width), sd.Height < dd.Height ? sd.Height : dd.Height, 1};
+        l->CopyTextureRegion(&dl, 0, 0, 0, &sl, &box);
+    }
+    r->g->gpu_written = true;
+    r->g->dirty = false;
+    r->g->depth_epoch++;                           // (a depth shadow taken from it is out of date)
+    if (g_alias_copies++ < 12)
+        hlog("own: alias sync at %llx: %llux%u format %u (flags %x) gets the contents of %llux%u format %u (flags %x), written over the same memory after it (%s)",
+             (unsigned long long)r->addr, (unsigned long long)dd.Width, dd.Height, (unsigned)dd.Format, (unsigned)dd.Flags, (unsigned long long)sd.Width, sd.Height,
+             (unsigned)sd.Format, (unsigned)sd.Flags, whole ? "whole" : "the part both have");
+}
+static void alias_last_forget(GpuRes *g) {
+    if (!g || g_alias_last.empty()) return;
+    for (auto it = g_alias_last.begin(); it != g_alias_last.end();) it = it->second.g == g ? g_alias_last.erase(it) : std::next(it);
+}
 static void res_gpu_free(GxResource *r) {
     if (!r->g) return;
     std::lock_guard<std::mutex> lk(G.lock);
     if (G.last_sc == r) G.last_sc = NULL;
     if (r->g->refs > 1) { r->g->refs--; r->g = NULL; return; }     // its alias still uses it
+    alias_last_forget(r->g);
     if (r->g->alias_addr) {
         auto it = g_alias.find(r->g->alias_addr);
         if (it != g_alias.end() && it->second == r->g) g_alias.erase(it);
@@ -2602,6 +2703,92 @@ static uint64_t srv_record_copy(GxResource *r, uint64_t elem) {
 }
 static GxShader *g_cb_shader;                       // the stage's shader (set by stage_tables for the census)
 static UINT g_cb_slot;
+// Depth targets' HTILE ranges (gx.cpp htile_expand) and what a shader reading one gets: every tile "expanded", so it reads
+// the depth itself (2026-12-16). The buffers: upload-heap memory filled once with the expanded value, one per value.
+struct HtileRange { uint64_t addr, bytes; uint32_t value; };
+static std::vector<HtileRange> g_htile;
+static std::mutex g_htile_lock;
+static void htile_note(uint64_t addr, uint64_t bytes, uint32_t value) {
+    std::lock_guard<std::mutex> g(g_htile_lock);
+    for (HtileRange &h : g_htile)
+        if (h.addr == addr) { if (bytes > h.bytes) h.bytes = bytes; h.value = value; return; }
+    g_htile.push_back({addr, bytes, value});
+}
+static bool htile_srv(DList *l, GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
+    GxResource *r = v->res;
+    if (!r || r->dim != 1 || !r->addr || r->htile_value == 1) return false;
+    if (!r->htile_value) {                        // looked up once per buffer (the depth targets are placed at the start)
+        std::lock_guard<std::mutex> g(g_htile_lock);
+        r->htile_value = 1;
+        for (const HtileRange &h : g_htile)
+            if (r->addr >= h.addr && r->addr < h.addr + h.bytes) { r->htile_value = h.value; break; }
+        if (r->htile_value == 1) return false;
+    }
+    uint32_t value = r->htile_value;
+    static const uint64_t BYTES = 8u << 20;
+    static ID3D12Resource *bufs[2];               // [0] Z only, [1] with stencil
+    int k = value == 0xfffff3ffu ? 1 : 0;
+    if (!bufs[k]) {
+        D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = BYTES; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        uint32_t *p = NULL;
+        D3D12_RANGE none = {0, 0};
+        if (FAILED(G.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, __uuidof(ID3D12Resource), (void **)&bufs[k])) ||
+            FAILED(bufs[k]->Map(0, &none, (void **)&p)) || !p) {
+            if (bufs[k]) { bufs[k]->Release(); bufs[k] = NULL; }
+            return false;
+        }
+        for (uint64_t i = 0; i < BYTES / 4; i++) p[i] = value;
+        bufs[k]->Unmap(0, NULL);
+        hlog("own: HTILE read by a shader (buffer %p at %llx): it reads every tile as expanded (%08x)", (void *)r, (unsigned long long)r->addr, value);
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = srv_desc_of(v, NULL);
+    if (d.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return false;
+    uint64_t elem = d.Buffer.StructureByteStride ? d.Buffer.StructureByteStride : 4;
+    if (d.Format != DXGI_FORMAT_UNKNOWN && d.Format != DXGI_FORMAT_R32_TYPELESS) { UINT bpe, blk; fmt_info(d.Format, &bpe, &blk); elem = bpe ? bpe : 4; }
+    d.Buffer.FirstElement = 0;                    // (the same value everywhere)
+    if ((uint64_t)d.Buffer.NumElements * elem > BYTES) d.Buffer.NumElements = (UINT)(BYTES / elem);
+    l->MkSrv(bufs[k], &d, dst);
+    return true;
+}
+// A plain R32 texture the title makes over a depth buffer's memory to read its depth (2026-12-16): the half-resolution
+// depth downsample (CS 5d665da8) reads the 3840x2160 D32S8 depth buffer through a 3840x2176 R32 texture over the same
+// memory (title 102710000). A separate D3D12 resource cannot see another's memory and the two cannot be copied (other
+// formats), so the downsample read zeros: the half-resolution depth and its smaller levels were 0 everywhere (the
+// water took itself for bottomless: black). Such a view, on a texture the GPU never wrote itself, goes onto the depth
+// buffer's depth plane instead (its shadow copy while that buffer is the draw's depth target). GUARDIANS_ALIAS_SYNC=0: off.
+static bool alias_depth_srv(DList *l, GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
+    GxResource *r = v->res;
+    if (!r || r->dim != 3 || !r->addr || !r->g || r->g->gpu_written || g_alias.empty() || !alias_sync_on()) return false;
+    auto it = g_alias.find(r->addr);              // the GPU side made first over that memory
+    GpuRes *dg = it != g_alias.end() ? it->second : NULL;
+    if (!dg || dg == r->g || !dg->r) return false;
+    D3D12_RESOURCE_DESC dd = dg->r->GetDesc();
+    if (!(dd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dd.DepthOrArraySize != 1 ||
+        dd.SampleDesc.Count != 1 || (dd.Format != DXGI_FORMAT_R32G8X24_TYPELESS && dd.Format != DXGI_FORMAT_R32_TYPELESS))
+        return false;
+    const D3D11_SHADER_RESOURCE_VIEW_DESC *s = (const D3D11_SHADER_RESOURCE_VIEW_DESC *)v->desc;
+    UINT vf = s->Format ? s->Format : res_format(r);
+    if ((vf != DXGI_FORMAT_R32_FLOAT && vf != DXGI_FORMAT_R32_TYPELESS) || (s->ViewDimension != 0 && s->ViewDimension != 4) || r->t2.Width != dd.Width ||
+        r->t2.Height < dd.Height)
+        return false;
+    ID3D12Resource *src = dg->r;
+    if (dg == g_cur_dsv) { if (!(src = depth_shadow(l, dg))) return false; }
+    else res_barrier(l, dg, (D3D12_RESOURCE_STATES)(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+    d.Format = dd.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : DXGI_FORMAT_R32_FLOAT;
+    d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Texture2D.MipLevels = 1;
+    l->MkSrv(src, &d, dst);
+    static volatile int32_t n;
+    if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 4)
+        hlog("own: alias depth view at %llx: the %ux%u R32 texture reads the %llux%u depth buffer's depth plane%s", (unsigned long long)r->addr, r->t2.Width,
+             r->t2.Height, (unsigned long long)dd.Width, dd.Height, dg == g_cur_dsv ? " (its copy: it is the draw's depth target)" : "");
+    return true;
+}
 static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base, GxView **uavs,
                          const uint32_t *ud = NULL, const uint32_t *uav_off = NULL) {
     // constant buffers
@@ -2698,6 +2885,7 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
         D3D12_CPU_DESCRIPTOR_HANDLE dst = heap_cpu(G.gpu_view, G.inc_view, base + N_CBV + i);
         GxView *v = i < nsrv ? st.srv[i] : NULL;
         D3D12_CPU_DESCRIPTOR_HANDLE src;
+        if (v && v->res && v->res->dim == 1 && !g_htile.empty() && htile_srv(l, v, dst)) continue;   // a depth target's HTILE: all expanded
         if (v && v->res && v->res->dim == 1 && (!v->res->g || !v->res->g->gpu_written) && v->res->bd.ByteWidth <= SNAPSHOT_MAX) {
             // a small CPU-written buffer: an SRV on this draw's copy in the upload ring
             D3D12_GPU_VIRTUAL_ADDRESS va; uint64_t n;
@@ -2722,6 +2910,7 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
             continue;
         }
         if (v && g_dsv_shadow && v->res->g == g_cur_dsv) {
+            alias_sync(l, v->res);
             ID3D12Resource *sh = depth_shadow(l, g_cur_dsv);
             if (sh) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC sd = srv_desc_of(v, v->res->g);
@@ -2735,6 +2924,8 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
                 if (sd->ViewDimension == D3D11_SRV_DIMENSION_BUFFER && sd->Buffer.NumElements)
                     g_up_need = ((uint64_t)sd->Buffer.FirstElement + sd->Buffer.NumElements) * v->res->bd.StructureByteStride;
             }
+            if (v->res->dim == 3 && alias_depth_srv(l, v, dst)) continue;
+            if (v->res->dim == 3) alias_sync(l, v->res);
             res_upload_q(l, v->res);
             if (v->res->dim == 1) res_sync_buffer(l, v->res, 0, v->res->bd.ByteWidth);
             g_up_need = 0;
@@ -2777,8 +2968,11 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
                     }
                 }
                 res_upload(l, v->res);
+                alias_sync(l, v->res);
                 res_barrier(l, v->res->g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 if (!v->res->g->gpu_written) note_first_gpu_write(v->res, "a compute UAV");
+                watch_write(v->res, "a compute UAV", st.shader ? st.shader->hash : 0, 0);
+                alias_wrote(v->res);
                 v->res->g->gpu_written = true;
                 uint32_t uoff = uav_off ? uav_off[i] : 0;
                 const GpuView *gvo = (const GpuView *)v->gpu;
@@ -2971,7 +3165,140 @@ enum DrawKind { DK_DRAW, DK_INDEXED, DK_INSTANCED, DK_INDEXED_INSTANCED, DK_INDI
 static thread_local GxResource *g_ind_args;
 static thread_local uint64_t g_ind_call_ra;
 static int g_list_depth_now();
+// (dump frame) a GPU-written vertex buffer's bytes as the GPU holds them at the draw: copied into a readback buffer,
+// logged by dump_vb_gpu_log once the frame is done (its CPU memory can be all zero while the GPU's copy has the data)
+struct DumpVbGpu { ID3D12Resource *rb; int q; UINT slot; uint32_t bytes; GxResource *r; };
+static std::vector<DumpVbGpu> g_dump_vb_gpu;
+static void dump_vb_gpu(DList *l, int q, UINT slot, GxResource *r, UINT off) {
+    if (g_dump_vb_gpu.size() >= 64) return;
+    uint64_t n = r->g->bytes > off ? r->g->bytes - off : 0;
+    if (n > (1u << 20)) n = 1u << 20;
+    if (!n) return;
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = n; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource *rb = NULL;
+    if (FAILED(G.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, __uuidof(ID3D12Resource), (void **)&rb))) return;
+    res_barrier(l, r->g, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    l->CopyBufferRegion(rb, 0, r->g->r, off, n);
+    res_barrier(l, r->g, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER);
+    g_dump_vb_gpu.push_back({rb, q, slot, (uint32_t)n, r});
+}
+static void dump_vb_gpu_log() {
+    for (DumpVbGpu &d : g_dump_vb_gpu) {
+        const uint8_t *p = NULL;
+        D3D12_RANGE rr = {0, d.bytes};
+        if (SUCCEEDED(d.rb->Map(0, &rr, (void **)&p)) && p) {
+            size_t nz = 0;
+            for (size_t j = 0; j + 4 <= d.bytes; j += 4) if (*(const uint32_t *)(p + j)) nz++;
+            const float *f = (const float *)p;
+            const uint32_t *u = (const uint32_t *)p;
+            size_t same = 0;
+            for (size_t j = 0; j + 4 <= d.bytes; j += 4) same += *(const uint32_t *)(p + j) == u[0];
+            hlog("own: dump draw %d VB%u %p ON THE GPU: %zu nonzero words in the first %u bytes; %g %g %g %g | %g %g %g %g; words %08x %08x %08x %08x, %zu equal the first",
+                 d.q, d.slot, (void *)d.r, nz, d.bytes, f[0], f[1], f[2], f[3], d.bytes >= 32 ? f[4] : 0.0, d.bytes >= 32 ? f[5] : 0.0, d.bytes >= 32 ? f[6] : 0.0,
+                 d.bytes >= 32 ? f[7] : 0.0, u[0], d.bytes >= 8 ? u[1] : 0u, d.bytes >= 12 ? u[2] : 0u, d.bytes >= 16 ? u[3] : 0u, same);
+            D3D12_RANGE none = {0, 0};
+            d.rb->Unmap(0, &none);
+        }
+        d.rb->Release();
+    }
+    g_dump_vb_gpu.clear();
+}
+// (dump frame) every mip of a texture (array slice 0) as the GPU holds it, logged by dump_tex_gpu_log: nonzero bytes per mip
+struct DumpTexGpu { ID3D12Resource *rb; int q; UINT slot; GxView *v; UINT mips; UINT64 total; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[16]; UINT rows[16]; UINT64 rowb[16]; };
+static std::vector<DumpTexGpu> g_dump_tex_gpu;
+static void dump_tex_gpu(DList *l, int q, UINT slot, GxView *v) {
+    if (g_dump_tex_gpu.size() >= 48) return;
+    GpuRes *g = v->res->g;
+    D3D12_RESOURCE_DESC rd = g->r->GetDesc();
+    DumpTexGpu t = {};
+    t.q = q; t.slot = slot; t.v = v;
+    t.mips = rd.MipLevels < 16 ? rd.MipLevels : 16;
+    UINT64 total = 0;
+    G.d3d->GetCopyableFootprints(&rd, 0, t.mips, 0, t.fp, t.rows, t.rowb, &total);
+    {   // what the game's memory holds there (tiled bytes, so only a count): about the size of all mips
+        UINT bpe = 4, blk = 1;
+        fmt_info(rd.Format, &bpe, &blk);
+        uint64_t bytes = (uint64_t)rd.Width * rd.Height * (bpe ? bpe : 4) / ((uint64_t)blk * blk) * 4 / 3, nz = 0, unread = 0;
+        const uint8_t *p = v->res->addr ? (const uint8_t *)v->res->addr : NULL;
+        for (uint64_t o = 0; p && o < bytes; o += 4096) {
+            uint8_t page[4096];
+            uint64_t n = bytes - o < 4096 ? bytes - o : 4096;
+            if (!safe_copy(page, p + o, n)) { unread += n; continue; }
+            for (uint64_t j = 0; j < n; j++) nz += page[j] != 0;
+        }
+        hlog("own: dump draw %d PS t%u %p (%llux%u, format %u, %u mips, resource dim %u, tile %u, addr %llx): in the game's memory %llu of %llu bytes nonzero, %llu unreadable; copyable size %llu",
+             q, slot, (void *)v->res, (unsigned long long)rd.Width, rd.Height, (unsigned)rd.Format, rd.MipLevels, (unsigned)rd.Dimension, v->res->tile,
+             (unsigned long long)v->res->addr, (unsigned long long)nz, (unsigned long long)bytes, (unsigned long long)unread, (unsigned long long)total);
+    }
+    if (!total || total == ~0ull) return;
+    t.total = total;
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = total; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    HRESULT hr = G.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL, __uuidof(ID3D12Resource), (void **)&t.rb);
+    if (FAILED(hr)) { hlog("own: dump draw %d PS t%u: readback buffer of %llu bytes not made (hr %08x)", q, slot, (unsigned long long)total, (unsigned)hr); return; }
+    res_barrier(l, g, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    for (UINT m = 0; m < t.mips; m++) {
+        D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
+        dl.pResource = t.rb; dl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dl.PlacedFootprint = t.fp[m];
+        sl.pResource = g->r; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sl.SubresourceIndex = m;
+        l->CopyTextureRegion(&dl, 0, 0, 0, &sl, NULL);
+    }
+    res_barrier(l, g, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    g_dump_tex_gpu.push_back(t);
+}
+static void dump_tex_gpu_log() {
+    for (DumpTexGpu &t : g_dump_tex_gpu) {
+        const uint8_t *p = NULL;
+        D3D12_RANGE rr = {0, (SIZE_T)t.total};
+        if (FAILED(t.rb->Map(0, &rr, (void **)&p)) || !p) { hlog("own: dump draw %d PS t%u: readback not mapped", t.q, t.slot); t.rb->Release(); continue; }
+        const D3D11_SHADER_RESOURCE_VIEW_DESC *s = (const D3D11_SHADER_RESOURCE_VIEW_DESC *)t.v->desc;
+        char line[1200];
+        int m = snprintf(line, sizeof line, "own: dump draw %d PS t%u %p (%ux%u, format %u, %u mips; view dim %u most detailed %u count %u, view min LOD %g, resource min LOD %g) ON THE GPU, nonzero bytes per mip:",
+                         t.q, t.slot, (void *)t.v->res, t.v->res->t2.Width, t.v->res->t2.Height, (unsigned)t.v->res->t2.Format, t.mips, (unsigned)s->ViewDimension,
+                         s->Texture2D.MostDetailedMip, s->Texture2D.MipLevels, t.v->min_lod, t.v->res->min_lod);
+        for (UINT k = 0; k < t.mips && m < (int)sizeof line - 40; k++) {
+            uint64_t nz = 0, all = 0;
+            for (UINT y = 0; y < t.rows[k]; y++) {
+                const uint8_t *row = p + t.fp[k].Offset + (UINT64)y * t.fp[k].Footprint.RowPitch;
+                for (UINT64 x = 0; x < t.rowb[k]; x++) nz += row[x] != 0;
+                all += t.rowb[k];
+            }
+            m += snprintf(line + m, sizeof line - m, " %u:%llu/%llu", k, (unsigned long long)nz, (unsigned long long)all);
+        }
+        if (t.mips >= 1 && t.fp[0].Footprint.Format != DXGI_FORMAT_UNKNOWN && (t.rowb[0] / (t.fp[0].Footprint.Width ? t.fp[0].Footprint.Width : 1)) == 4) {
+            // 32-bit texels: how uniform is mip 0 (a target that only got its clear is one value), and a few samples
+            std::unordered_map<uint32_t, uint32_t> seen;
+            uint32_t first = *(const uint32_t *)(p + t.fp[0].Offset), same = 0, looked = 0;
+            for (UINT y = 0; y < t.rows[0]; y += 17)
+                for (UINT x = 0; x < t.fp[0].Footprint.Width; x += 13) {
+                    uint32_t w = *(const uint32_t *)(p + t.fp[0].Offset + (UINT64)y * t.fp[0].Footprint.RowPitch + x * 4ull);
+                    looked++; same += w == first;
+                    if (seen.size() < 4096) seen[w]++;
+                }
+            m += snprintf(line + m, sizeof line - m, "; mip 0: %u of %u samples equal the first texel %08x, %zu distinct values; GPU side %p resource %p",
+                          same, looked, first, seen.size(), (void *)t.v->res->g, t.v->res->g ? (void *)t.v->res->g->r : NULL);
+        }
+        hlog("%s", line);
+        D3D12_RANGE none = {0, 0};
+        t.rb->Unmap(0, &none);
+        t.rb->Release();
+    }
+    g_dump_tex_gpu.clear();
+}
 static void note_first_gpu_write(GxResource *r, const char *how) {   // (diagnostic) draw-arguments buffers
+    {   // GUARDIANS_GPUW_LOG=1 (diagnostic): every buffer's first GPU write (what wrote it), not only draw arguments
+        static int all = -1;
+        if (all < 0) { char v[8] = {}; all = env_get("GUARDIANS_GPUW_LOG", v, sizeof v) && v[0] == '1'; }
+        static volatile int32_t na;
+        if (all && r && r->dim == 1 && __atomic_add_fetch(&na, 1, __ATOMIC_RELAXED) <= 3000)
+            hlog("own: gpuw: buffer %p at %llx (%u B, bind %#x, misc %#x) first written by the GPU: %s (%s)", (void *)r, (unsigned long long)r->addr,
+                 r->bd.ByteWidth, r->bd.BindFlags, r->bd.MiscFlags, how, g_list_depth_now() ? "from a command list" : "directly");
+    }
     if (!r || r->dim != 1 || !(r->bd.MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS)) return;
     static volatile int32_t n;
     if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) > 40) return;
@@ -2981,8 +3308,10 @@ static void note_first_gpu_write(GxResource *r, const char *how) {   // (diagnos
          g_list_depth_now() ? "from a command list" : "directly");
 }
 #include "gx_argtrace.inl"
+#include "gx_fillwatch.inl"
 static thread_local UINT g_ind_off;
 static thread_local bool g_ind_indexed;
+#include "gx_bbox.inl"
 static ID3D12CommandSignature *g_sig_draw[2];
 // GUARDIANS_LUMA=1 (diagnostic): each frame's (VS, PS) pairs with their draw counts, first render target and blend,
 // kept for the last 160 frames, so a flash the brightness probe finds (gx.cpp luma_read) can be told apart by what
@@ -3305,7 +3634,10 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     for (UINT i = 0; i < rs->nrtv && i < 8; i++) {
         GxView *v = rs->rtv[i];
         if (!v || !view_cpu(v, &rtv[nrt])) continue;
+        alias_sync(l, v->res);
         res_barrier(l, v->res->g, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        watch_write(v->res, "a render target", rs->st[ST_VS].shader ? rs->st[ST_VS].shader->hash : 0, rs->st[ST_PS].shader ? rs->st[ST_PS].shader->hash : 0);
+        alias_wrote(v->res);
         v->res->g->gpu_written = true;
         const D3D11_RENDER_TARGET_VIEW_DESC *s = (const D3D11_RENDER_TARGET_VIEW_DESC *)v->desc;
         rtf[nrt] = s->Format ? s->Format : (DXGI_FORMAT)res_format(v->res);
@@ -3324,8 +3656,11 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             if (rs->st[s].srv[i] && rs->st[s].srv[i]->res == rs->dsv->res) { g_dsv_shadow = true; break; }
     if (has_ds) {
         g_cur_dsv = rs->dsv->res->g;
+        alias_sync(l, rs->dsv->res);
         res_barrier(l, rs->dsv->res->g, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         rs->dsv->res->g->gpu_written = true;
+        if (!ds_ro) watch_write(rs->dsv->res, "a depth target", rs->st[ST_VS].shader ? rs->st[ST_VS].shader->hash : 0, rs->st[ST_PS].shader ? rs->st[ST_PS].shader->hash : 0);
+        if (!ds_ro) alias_wrote(rs->dsv->res);
         const D3D11_DEPTH_STENCIL_VIEW_DESC *s = (const D3D11_DEPTH_STENCIL_VIEW_DESC *)rs->dsv->desc;
         dsf = fmt_dsv(s->Format ? s->Format : res_format(rs->dsv->res));
         if (dsf == DXGI_FORMAT_D16_UNORM) {
@@ -3412,7 +3747,16 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             GxView *v = (uav_decl >> i & 1) ? rs->gfx_uav[i] : NULL;
             if (v && v->res && view_cpu(v, &src)) {
                 res_upload(l, v->res);
+                alias_sync(l, v->res);
                 res_barrier(l, v->res->g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                alias_wrote(v->res);
+                if (!v->res->g->gpu_written) {
+                    char how[96];
+                    snprintf(how, sizeof how, "a graphics UAV u%u (VS %016llx PS %016llx)", i, rs->st[ST_VS].shader ? (unsigned long long)rs->st[ST_VS].shader->hash : 0ull,
+                             rs->st[ST_PS].shader ? (unsigned long long)rs->st[ST_PS].shader->hash : 0ull);
+                    note_first_gpu_write(v->res, how);
+                    watch_write(v->res, "a graphics UAV", rs->st[ST_VS].shader ? rs->st[ST_VS].shader->hash : 0, rs->st[ST_PS].shader ? rs->st[ST_PS].shader->hash : 0);
+                }
                 v->res->g->gpu_written = true;
                 l->CopyDesc(dst, src);
             } else l->CopyDesc(dst, G.null_uav);
@@ -3649,6 +3993,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     if (EC.pso != pso) { l->SetPipelineState(pso); EC.pso = pso; }
     if (EC.topo != topo) { l->IASetPrimitiveTopology(topo); EC.topo = topo; }
     int q = dump_draw_begin(l, rs, k, a, b, topo, nrt, rtf[0], dsf, nvb, vbv[0].SizeInBytes);
+    dump_bbox(rs, q, k, a, b, d);
     if (so_this) dump_so_begin(l, q);
     if (q >= 0 && rs->st[ST_PS].shader) {          // GUARDIANS_DUMP_SRV_PS=<hash prefix>: that pixel shader's 2D textures as it reads them
         static char want[24] = {1};
@@ -3677,6 +4022,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             hlog("own: dump draw %d VB%u %p addr %llx (%s, %u B, stride %u, offset %u): %zu nonzero words in the first MiB; %g %g %g %g",
                  q, i, (void *)r, (unsigned long long)r->addr, r->addr ? "title memory" : "ours", r->bd.ByteWidth, rs->vb_stride[i], rs->vb_off[i],
                  nz, n >= 16 ? f[0] : 0.0, n >= 16 ? f[1] : 0.0, n >= 16 ? f[2] : 0.0, n >= 16 ? f[3] : 0.0);
+            if (r->g && r->g->buffer && r->g->r && r->g->gpu_written) dump_vb_gpu(l, q, i, r, rs->vb_off[i]);   // what the GPU holds
         }
         // the tone mapper (PS b5d6e7...): the game code that issued it (return addresses on this thread's stack)
         if (rs->st[ST_PS].shader && rs->st[ST_PS].shader->hash == 0xb5d6e71aae4505edull) {
@@ -3793,6 +4139,23 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
                  r->dim == 1 ? "buffer" : "texture", sd->ViewDimension, sd->Format, res_format(r),
                  r->dim == 3 ? r->t2.Width : r->dim == 1 ? r->bd.ByteWidth : 0u, r->dim == 3 ? r->t2.Height : 0u, r->tile,
                  (unsigned long long)r->addr, r->g ? (int)r->g->gpu_written : -1);
+        }
+        {   // GUARDIANS_DUMP_TEX_PS=<hash prefix>: each mip of that pixel shader's textures, as the GPU holds them (bindings resolved here)
+            static char want[24] = {1};
+            if (want[0] == 1) { want[0] = 0; env_get("GUARDIANS_DUMP_TEX_PS", want, sizeof want); }
+            char hx[24];
+            snprintf(hx, sizeof hx, "%016llx", rs->st[ST_PS].shader ? (unsigned long long)rs->st[ST_PS].shader->hash : 0ull);
+            static int done_draws;
+            if (want[0] && !strncmp(hx, want, strlen(want)) && done_draws++ < 2)
+                for (UINT i = 0; i < N_SRV; i++) {
+                    GxView *v = rs->st[ST_PS].srv[i];
+                    if (v && v->res && v->res->dim == 3 && v->res->g && v->res->g->r && v->res->g != g_cur_dsv) dump_tex_gpu(l, q, i, v);
+                    else if (v && v->res && v->res->dim == 3)
+                        hlog("own: dump draw %d PS t%u %p not read back: GPU side %p, D3D12 resource %p, addr %llx, dirty %d, subresources up %zu (version %u), retry at frame %llu (now %llu)",
+                             q, i, (void *)v->res, (void *)v->res->g, v->res->g ? (void *)v->res->g->r : NULL, (unsigned long long)v->res->addr,
+                             v->res->g ? (int)v->res->g->dirty : -1, v->res->g ? v->res->g->sub_up.size() : 0, v->res->g ? v->res->g->sub_up_version : 0,
+                             v->res->g ? (unsigned long long)v->res->g->retry_at : 0ull, (unsigned long long)G.frames);
+                }
         }
         hlog("own: dump draw %d HS %016llx DS %016llx GS %016llx", q,
              rs->st[ST_HS].shader ? (unsigned long long)rs->st[ST_HS].shader->hash : 0ull,
@@ -3988,7 +4351,16 @@ static void rd_dispatch(GxContext *c, UINT x, UINT y, UINT z, GxResource *args =
     struct Guard { ~Guard() { g_in_draw = false; } } guard;
     at_dispatch(rs, args ? "run (indirect)" : "run");
     l->SetComputeRootSignature(G.rs_cs);
-    stage_tables(l, rs->st[ST_CS], true, 0, rs->uav, rs->ud, rs->uav_off);
+    {   // GUARDIANS_FORCE_INST=2 (test): the draw-argument fill writes instance count 1 into every record (mask all ones)
+        static int force = -1;
+        if (force < 0) { char v[8] = {}; force = env_get("GUARDIANS_FORCE_INST", v, sizeof v) ? v[0] - '0' : 0; }
+        if (force == 2 && rs->st[ST_CS].shader && rs->st[ST_CS].shader->hash == 0xb7acbd0cde66b897ull) {
+            uint32_t ud[16];
+            memcpy(ud, rs->ud, sizeof ud);
+            ud[4] = 0xffffffffu;
+            stage_tables(l, rs->st[ST_CS], true, 0, rs->uav, ud, rs->uav_off);
+        } else stage_tables(l, rs->st[ST_CS], true, 0, rs->uav, rs->ud, rs->uav_off);
+    }
     if (late_on()) {
         for (UINT i = 0; i < N_SRV; i++) {
             GxView *v = rs->st[ST_CS].srv[i];
@@ -4025,7 +4397,30 @@ static void rd_dispatch(GxContext *c, UINT x, UINT y, UINT z, GxResource *args =
         }
         if (!ar || g_draw_broken) { gfx_list(); return; }
         l->ExecuteIndirect(g_sig_dispatch, 1, ar, ao, NULL, 0);
-    } else l->Dispatch(x, y, z);
+    } else { l->Dispatch(x, y, z); fw_dispatch(rs, x); }
+    if (dump_capturing() && rs->st[ST_CS].shader) {   // GUARDIANS_DUMP_UAV_CS=<hash prefix>: its UAV textures as the GPU holds them after it
+        static char want[24] = {1};
+        if (want[0] == 1) { want[0] = 0; env_get("GUARDIANS_DUMP_UAV_CS", want, sizeof want); }
+        char hx[24];
+        snprintf(hx, sizeof hx, "%016llx", (unsigned long long)rs->st[ST_CS].shader->hash);
+        if (want[0] && !strncmp(hx, want, strlen(want))) {
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            l->ResourceBarrier(1, &b);
+            for (UINT i = 0; i < N_UAV; i++) {
+                GxView *v = rs->uav[i];
+                if (v && v->res && v->res->dim == 3 && v->res->g && v->res->g->r) dump_tex_gpu(l, 7000 + (int)i, i, v);
+            }
+            for (UINT i = 0; i < N_SRV; i++) {     // its buffer inputs too (the HTILE), as the GPU holds them
+                GxView *v = rs->st[ST_CS].srv[i];
+                if (v && v->res && v->res->dim == 1 && v->res->g && v->res->g->r && v->res->g->buffer) {
+                    hlog("own: dump CS input t%u: buffer %p at %llx (%u B), GPU side gpu-written %d shared %d dirty %d", i, (void *)v->res, (unsigned long long)v->res->addr,
+                         v->res->bd.ByteWidth, (int)v->res->g->gpu_written, (int)v->res->g->shared, (int)v->res->g->dirty);
+                    dump_vb_gpu(l, 7100 + (int)i, i, v->res, 0);
+                }
+            }
+        }
+    }
     if (!g_twin_out.empty()) twin_out(l);
     {   // GUARDIANS_DOUBLE_CS=<hash prefix> (test): that compute shader's dispatches run twice (its cost, measured)
         static char dbl[24] = {1};
@@ -4064,6 +4459,16 @@ static void rd_dispatch(GxContext *c, UINT x, UINT y, UINT z, GxResource *args =
 }
 static void rd_draw_indirect(GxContext *c, bool indexed, GxResource *args, UINT off) {
     if (!args) return;
+    if (ctx_live(c)) fw_draw(ctx_rs(c), args, off);
+    {   // GUARDIANS_FORCE_INST=1 (test): an indexed indirect draw whose instance count reads 0 is drawn once anyway
+        static int force = -1;
+        if (force < 0) { char v[8] = {}; force = env_get("GUARDIANS_FORCE_INST", v, sizeof v) && v[0] >= '1'; if (force) hlog("own: GUARDIANS_FORCE_INST=%s (test)", v); }
+        uint32_t w[5];
+        if (force && indexed && args->own_shared && (uint64_t)off + 20 <= args->bd.ByteWidth && safe_copy((uint8_t *)w, res_cpu(args) + off, 20) && w[0] && !w[1]) {
+            rd_draw(c, DK_INDEXED_INSTANCED, w[0], 1, w[2], (INT)w[3], w[4]);
+            return;
+        }
+    }
     g_ind_args = args; g_ind_off = off; g_ind_indexed = indexed;
     rd_draw(c, DK_INDIRECT, 1, 1, 0, 0, 0);
     g_ind_args = NULL;
@@ -4075,7 +4480,7 @@ static void rd_clear_rtv(GxContext *c, GxView *v, const float *color) {
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!l || !view_cpu(v, &h)) return;
     res_barrier(l, v->res->g, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    v->res->g->gpu_written = true;
+    v->res->g->gpu_written = true; watch_write(v->res, "rd_clear_rtv", 0, 0); alias_wrote(v->res);
     v->res->g->dirty = false;
     if (dump_capturing())
         hlog("own: dump ev clear RTV %p of %p @%llx (format %u) to %g %g %g %g before draw %zu", (void *)v, (void *)v->res,
@@ -4089,7 +4494,7 @@ static void rd_clear_dsv(GxContext *c, GxView *v, UINT flags, float depth, UINT8
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!l || !view_cpu(v, &h)) return;
     res_barrier(l, v->res->g, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-    v->res->g->gpu_written = true;
+    v->res->g->gpu_written = true; watch_write(v->res, "rd_clear_dsv", 0, 0); alias_wrote(v->res);
     v->res->g->dirty = false;
     l->ClearDepthStencilView(h, (D3D12_CLEAR_FLAGS)(flags & 3), depth, stencil, 0, NULL);
     v->res->g->depth_epoch++;
@@ -4126,7 +4531,7 @@ static void rd_clear_uav_uint(GxContext *c, GxView *v, const UINT *values) {
     }
     G.d3d->CopyDescriptorsSimple(1, heap_cpu(G.gpu_view, G.inc_view, i), h, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     res_barrier(l, v->res->g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    v->res->g->gpu_written = true;
+    v->res->g->gpu_written = true; watch_write(v->res, "rd_clear_uav_uint", 0, 0); alias_wrote(v->res);
     v->res->g->dirty = false;
     l->ClearUnorderedAccessViewUint(heap_gpu(G.gpu_view, G.inc_view, i), h, v->res->g->r, values, 0, NULL);
 }
@@ -4267,11 +4672,12 @@ static HRESULT rd_readback(GxResource *r, bool dont_wait) {
 }
 static void rd_copy_resource(GxContext *c, GxResource *dst, GxResource *src) {
     if (!ctx_live(c) || !dst || !src) return;
-    if (dump_capturing()) hlog("own: dump ev copy %p <- %p", (void *)dst, (void *)src);
+    if (dump_capturing()) hlog("own: dump ev copy %p <- %p (GPU sides %p <- %p, resources %p <- %p)", (void *)dst, (void *)src, (void *)dst->g, (void *)src->g, dst->g ? (void *)dst->g->r : NULL, src->g ? (void *)src->g->r : NULL);
     std::lock_guard<std::mutex> lk(G.lock);
     DList *l = gfx_list();
     GpuRes *d = res_gpu(dst), *s = res_gpu(src);
     if (!l || !d->r || !s->r) return;
+    alias_sync(l, src);
     res_upload(l, src);
     if (src->dim == 1) res_sync_buffer(l, src, 0, src->bd.ByteWidth);
     res_barrier(l, s, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -4284,6 +4690,8 @@ static void rd_copy_resource(GxContext *c, GxResource *dst, GxResource *src) {
         return;
     }
     if (!d->gpu_written) note_first_gpu_write(dst, "a copy");
+    watch_write(dst, "a copy", 0, 0);
+    alias_wrote(dst);
     d->gpu_written = true;
     d->dirty = false;
     d->depth_epoch++;
@@ -4309,6 +4717,8 @@ static void rd_copy_region(GxContext *c, GxResource *dst, UINT dsub, UINT x, UIN
     DList *l = gfx_list();
     GpuRes *d = res_gpu(dst), *s = res_gpu(src);
     if (!l || !d->r || !s->r) return;
+    alias_sync(l, src);
+    alias_sync(l, dst);
     res_upload(l, src);
     res_upload(l, dst);                           // a partial copy keeps the rest of the destination
     if (src->dim == 1) res_sync_buffer(l, src, box ? box->left : 0, box ? box->right - box->left : src->bd.ByteWidth);
@@ -4328,8 +4738,20 @@ static void rd_copy_region(GxContext *c, GxResource *dst, UINT dsub, UINT x, UIN
         if (depth) l->CopyTextureRegion(&dl, 0, 0, 0, &sl, NULL);     // depth: whole subresources only
         else l->CopyTextureRegion(&dl, x, y, z, &sl, box ? (const D3D12_BOX *)box : NULL);
     } else return;
-    if (!d->gpu_written) note_first_gpu_write(dst, "a copy region");
+    if (!d->gpu_written) {
+        char how[200];
+        if (d->buffer && s->buffer) {
+            uint64_t from = box ? box->left : 0, n = box ? box->right - box->left : s->bytes, nz = 0;
+            const uint8_t *sp = res_cpu(src);
+            for (uint64_t j = 0; sp && j + 4 <= n && from + j + 4 <= s->bytes && j < (4u << 20); j += 4) nz += *(const uint32_t *)(sp + from + j) != 0;
+            snprintf(how, sizeof how, "a copy region from %p at %llx (bytes %llu..%llu to +%u; source gpu-written %d, %llu nonzero words in its memory)", (void *)src,
+                     (unsigned long long)src->addr, (unsigned long long)from, (unsigned long long)(from + n), x, (int)s->gpu_written, (unsigned long long)nz);
+        } else snprintf(how, sizeof how, "a copy region");
+        note_first_gpu_write(dst, how);
+        watch_write(dst, "a copy region", 0, 0);
+    }
     d->gpu_written = true;
+    alias_wrote(dst);
     d->dirty = false;
     d->depth_epoch++;
     res_queue_readback(l, dst);
@@ -4540,6 +4962,7 @@ static bool rd_present_copy(ID3D12Resource *bb) {
         g_ind_drops.clear();
     }
     at_frame_end();
+    fw_frame_end();
     gfx_submit();
     G.frames++;
     {   // the last frame's draws (the host's input recordings tell menus, videos and play apart by them)
