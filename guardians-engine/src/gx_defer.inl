@@ -208,6 +208,31 @@ static void replay(GxContext *imm, const CmdStream *s, int depth, bool bundle = 
                     hlog("own: a bundle's depth buffer (%ux%u) is not the size of the color targets it draws into (%ux%u): the bound one used", dw, dh, cw, ch);
                 dsv = rs->dsv;
             }
+            // ... and a depth buffer the bound one was made over gives way to it, depth-only bundles included (2026-12-16):
+            // at each resolution change the game makes its depth buffer again inside the old one's memory (3840x2160 at
+            // 102710000 -> 3584x2160 at 102820000) and keeps executing bundles recorded at the old sizes. Their depth went
+            // into the dead buffers, and in mission 1's ending cutscene the first shot of Blue Team's corridor after
+            // Halsey's close-ups had no corridor and no Spartans for 1.5 s (their color pass found no depth of its own
+            // in the bound buffer). Same format, one slice each, other sizes, overlapping memory: the shadow casters'
+            // own 2-slice map stays theirs.
+            auto older_self = [](const GxView *rec, const GxView *now) {
+                if (!rec || !now || !rec->res || !now->res || rec->res == now->res) return false;
+                const GxResource *a = rec->res, *b = now->res;
+                if (a->dim != 3 || b->dim != 3 || !a->addr || !b->addr || a->t2.Format != b->t2.Format) return false;
+                if (a->t2.ArraySize != 1 || b->t2.ArraySize != 1) return false;
+                if (a->t2.Width == b->t2.Width && a->t2.Height == b->t2.Height) return false;
+                uint64_t ea = (uint64_t)a->t2.Width * a->t2.Height * 4, eb = (uint64_t)b->t2.Width * b->t2.Height * 4;
+                return a->addr < b->addr + eb && b->addr < a->addr + ea;   // (depth planes, 4 bytes a pixel at most)
+            };
+            if (dsv && dsv != rs->dsv && older_self(dsv, rs->dsv)) {
+                static volatile int32_t lg;
+                int32_t k = __atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED);
+                if (k <= 8 || (k & (k - 1)) == 0)
+                    hlog("own: a bundle's depth buffer %ux%u at %llx was made again as the bound %ux%u at %llx: the bound one used (%d so far)",
+                         dsv->res->t2.Width, dsv->res->t2.Height, (unsigned long long)dsv->res->addr, rs->dsv->res->t2.Width,
+                         rs->dsv->res->t2.Height, (unsigned long long)rs->dsv->res->addr, (int)k);
+                dsv = rs->dsv;
+            }
             ((call8_t)imm->fast[34])(imm, rs->nrtv, (uint64_t)cur, (uint64_t)dsv, 0, 0, 0, 0);
             continue;
         }
