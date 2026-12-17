@@ -1668,8 +1668,28 @@ static void STDMETHODCALLTYPE ctx_set_scissors(GxContext *c, UINT n, const D3D11
     rs->nsc = n > 16 ? 16 : n;
     for (UINT i = 0; i < rs->nsc && r; i++) rs->sc[i] = {r[i].left, r[i].top, r[i].right, r[i].bottom};
 }
+// The 0-12 bytes between the 16-byte aligned start of the view at compute slot 0 and the byte offset the game bound it at:
+// user data 15, which the rewritten culling shaders add to every address in u0 (shader_rewrite.c). Set at every binding of the
+// slot, 0 included. It used to be set only for offsets other than 0: an object whose draw records start their buffer (the
+// first one in each new buffer, so one for every area loaded) got the rest of the object before it, and its instance
+// counts were written 4-12 bytes on, over the start index, base vertex and start instance of its draws: black
+// triangles across the whole room, or the light gone (after mission 1's security switch; 2026-12-12).
+// GUARDIANS_UAV_REST=0 (test): as it was.
+static void uav_rest(RState *rs, uint32_t rest, bool at_start, const GxView *v) {
+    static int always = -1;
+    if (always < 0) { char v[8]; always = !(env_get("GUARDIANS_UAV_REST", v, sizeof v) && v[0] == '0'); }
+    if (at_start && rs->ud[15] && v && v->res && v->res->dim == 1 && (v->res->bd.MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS)) {
+        static volatile int32_t n;
+        int32_t k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+        if (k <= 8 || (k & (k - 1)) == 0)
+            hlog("own: draw records at the start of their buffer bound after some %u bytes past a 16-byte boundary: %s; %d so far", rs->ud[15],
+                 always ? "theirs is 0" : "the rest is KEPT (GUARDIANS_UAV_REST=0)", (int)k);
+    }
+    if (!at_start || always) rs->ud[15] = rest;
+}
 static void STDMETHODCALLTYPE ctx_set_uavs(GxContext *c, UINT start, UINT n, GxView *const *pp, const UINT *) {
     RState *rs = ctx_rs(c);
+    if (start == 0 && n) uav_rest(rs, 0, true, pp ? pp[0] : NULL);
     for (UINT i = 0; i < n && start + i < N_UAV; i++) { set_ref(rs->uav[start + i], pp ? pp[i] : (GxView *)NULL); rs->uav_off[start + i] = 0; }
 }
 // CSSetShaderUserData(start, count, values) (slot 253): 16 values per context, read by the
@@ -1841,12 +1861,13 @@ static void fast_entries(GxContext *c, const uint8_t *p, const uint8_t *end) {
                         set_ref(rs->uav[slot + i], v);
                         uint32_t uo = (h >> 20 & 0x80) && st == 5 ? (uint32_t)off : 0;
                         const D3D11_UNORDERED_ACCESS_VIEW_DESC *ud = (const D3D11_UNORDERED_ACCESS_VIEW_DESC *)v->desc;
-                        if (uo && slot + i == 0 && ud->ViewDimension == 1 && (ud->Buffer.Flags & 1)) {
+                        if (st == 5 && slot + i == 0) {
                             // the culling's draw records: the view at the 16-byte aligned offset, the rest as user data 15
-                            uint32_t m = (uint32_t)((ud->Buffer.FirstElement * 4ull + uo) & 15);
+                            uint32_t m = 0;
+                            if (uo && ud->ViewDimension == 1 && (ud->Buffer.Flags & 1)) m = (uint32_t)((ud->Buffer.FirstElement * 4ull + uo) & 15);
                             if (m > uo) m = 0;
+                            uav_rest(rs, m, !uo, v);
                             uo -= m;
-                            rs->ud[15] = m;
                         }
                         rs->uav_off[slot + i] = uo;
                     }
