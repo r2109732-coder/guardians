@@ -89,6 +89,11 @@ struct GpuRes {
     // Constants the GPU wrote, bound at 4-byte offsets (shift_cbv): 64 copies of the buffer, each 4 bytes further on,
     // so every offset has one where it falls on a 256-byte boundary; made again after the GPU writes it (wepoch)
     uint64_t wepoch = 1, shift_epoch = 0;
+    // Byte ranges stream output wrote (gx_so.inl) in frame so_frame: the GPU's bytes there, kept out of the CPU page sync.
+    // The buffer is not "GPU-written" as a whole: the game's stream-output targets are its per-frame vertex rings,
+    // whose other parts the CPU writes every frame.
+    std::vector<std::pair<uint64_t, uint64_t>> so_rng;
+    uint64_t so_frame = 0;
     ID3D12Resource *shift = nullptr;
     D3D12_RESOURCE_STATES shift_state = D3D12_RESOURCE_STATE_COMMON;
     ID3D12Resource *rb = nullptr;              // slot 0 (also: "has readbacks")
@@ -1603,6 +1608,7 @@ static uint64_t res_cpu_len(GpuRes *g, const uint8_t *src, uint64_t total) {
     g->cpu_len = ok; g->cpu_len_frame = G.frames; g->cpu_len_src = src;
     return ok;
 }
+static bool so_live(const GpuRes *g) { return g && !g->so_rng.empty() && g->so_frame + 1 >= G.frames; }
 static void res_sync_buffer(DList *l, GxResource *r, uint64_t off, uint64_t n, bool every_use = false) {
     PROF(PB_SYNC);
     GpuRes *g = r->g;
@@ -1631,7 +1637,20 @@ static void res_sync_buffer(DList *l, GxResource *r, uint64_t off, uint64_t n, b
         uint64_t o = ring_alloc(bytes, 256);
         if (!safe_copy(G.ring_cpu + o, src + from, bytes)) return;   // the memory went away meanwhile: nothing goes up
         res_barrier(l, g, D3D12_RESOURCE_STATE_COPY_DEST);
-        l->CopyBufferRegion(g->r, from, G.ring, o, bytes);
+        if (so_live(g)) {                          // around what stream output wrote this frame (gx_so.inl)
+            uint64_t at = from, end = from + bytes;
+            while (at < end) {
+                uint64_t stop = end, skip_to = 0;
+                for (const auto &q : g->so_rng) {
+                    if (q.second <= at || q.first >= end) continue;
+                    if (q.first <= at) { if (q.second > skip_to) skip_to = q.second; }
+                    else if (q.first < stop) stop = q.first;
+                }
+                if (skip_to) { at = skip_to; continue; }
+                l->CopyBufferRegion(g->r, at, G.ring, o + (at - from), stop - at);
+                at = stop;
+            }
+        } else l->CopyBufferRegion(g->r, from, G.ring, o, bytes);
         gp_copy(bytes);
         g_ncp[0]++;
         G.cpu_rewrites++;
@@ -1973,6 +1992,7 @@ struct RState {
     GxResource *so[4];                           // SOSetTargets: stream-output buffers (gx_so.inl)
     UINT so_off[4];                              // their offsets (0xffffffff: on from where the last output stopped)
     uint32_t so_new;                             // bit i: so_off[i] given, put into its counter at the next draw
+    uint32_t so_new_was;                         // (GUARDIANS_SO_LOG) so_new at the last stream-output draw
 };
 static void *const *g_vt_def_ptr();
 // only our own objects are bound: anything else (a signature not as assumed) is reported once and ignored
@@ -2375,7 +2395,7 @@ static bool buffer_address(DList *l, GxResource *r, uint64_t offset, uint64_t wa
     if (resident < 0) { char v[8]; resident = env_get("GUARDIANS_VB_RESIDENT", v, sizeof v) && v[0] == '1' ? 1 : 0; }
     bool keep = resident && r->addr && n >= 2048 && (!g || !g->gpu_written) &&
                 (state == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER || state == D3D12_RESOURCE_STATE_INDEX_BUFFER);
-    if (!keep && (!g || !g->gpu_written) && !r->own_shared && r->bd.ByteWidth <= SNAPSHOT_MAX) {   // (shared args: read live)
+    if (!keep && (!g || !g->gpu_written) && !so_live(g) && !r->own_shared && r->bd.ByteWidth <= SNAPSHOT_MAX) {   // (shared args: read live)
         uint64_t key = fnv(fnv(fnv(1469598103934665603ull, &r, 8), &offset, 8), &n, 8);
         key = fnv(key, &r->version, 4);
         uint64_t hit;
@@ -2409,7 +2429,7 @@ static bool buffer_address(DList *l, GxResource *r, uint64_t offset, uint64_t wa
 static bool buffer_address_range(DList *l, GxResource *r, uint64_t offset, uint64_t lo, uint64_t hi, D3D12_GPU_VIRTUAL_ADDRESS *va, uint64_t *size) {
     if (!r || r->dim != 1) return false;
     GpuRes *g = r->g;
-    if ((g && g->gpu_written) || r->bd.ByteWidth > SNAPSHOT_MAX) return false;
+    if ((g && g->gpu_written) || so_live(g) || r->bd.ByteWidth > SNAPSHOT_MAX) return false;
     uint64_t total = r->bd.ByteWidth > offset ? r->bd.ByteWidth - offset : 0;
     if (hi > total) hi = total;
     if (lo >= hi) return false;
@@ -4223,7 +4243,11 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
                          rs->st[ST_PS].shader ? (unsigned long long)rs->st[ST_PS].shader->hash : 0ull);
         l->SetMarker(0, mk, (UINT)(n + 1) * 2);
     }
-    bool game_so = so_bind(l, rs);                 // its geometry shader streams out into the SOSetTargets buffers (gx_so.inl)
+    bool game_so = so_bind(l, rs, k, a, b);        // its geometry shader streams out into the SOSetTargets buffers (gx_so.inl)
+    if (g_so_log) {
+        if (game_so && so_log_on()) hlog("own: so-draw f%llu kind %d a %u b %u c %u d %d e %u", (unsigned long long)G.frames, (int)k, a, b, cc, d, e);
+        so_log_reads(rs, (int)k, a, b, cc, d, e);
+    }
     bool predicated = oq_predicate_begin(l, rs->pred, rs->pred_value);   // under the game's SetPredication: skipped on the GPU (gx_query.inl)
     flare_quad_note(rs, k, a, b);                  // (GUARDIANS_FLARE_DIAG)
     light_test_note(rs, k, a, b);                  // (GUARDIANS_LIGHT_DIAG)
