@@ -1262,10 +1262,17 @@ bool readable(const void *p, size_t n) {
     title_read_guard();
     return probe_pages((const volatile uint8_t *)p, (const volatile uint8_t *)p + n);
 }
-// a copy from the title's memory that returns false instead of faulting (loads the compiler keeps as loads)
+// a copy from the title's memory that returns false instead of faulting (loads the compiler keeps as loads; a cache line
+// a step, so the write-combined rings get whole lines and it keeps up with memcpy)
 __attribute__((noipa, optimize("no-tree-loop-distribute-patterns")))
 static bool safe_copy(uint8_t *dst, const uint8_t *src, size_t n) {
     size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(src + i)), b = _mm_loadu_si128((const __m128i *)(src + i + 16));
+        __m128i c = _mm_loadu_si128((const __m128i *)(src + i + 32)), d = _mm_loadu_si128((const __m128i *)(src + i + 48));
+        _mm_storeu_si128((__m128i *)(dst + i), a); _mm_storeu_si128((__m128i *)(dst + i + 16), b);
+        _mm_storeu_si128((__m128i *)(dst + i + 32), c); _mm_storeu_si128((__m128i *)(dst + i + 48), d);
+    }
     for (; i + 8 <= n; i += 8) { uint64_t v = *(const volatile uint64_t *)(src + i); memcpy(dst + i, &v, 8); }
     for (; i < n; i++) dst[i] = *(const volatile uint8_t *)(src + i);
     return true;
@@ -1280,7 +1287,24 @@ static void late_note(const void *r, uint64_t off, uint64_t len) { if (late_on()
 #include "gx_untile.inl"
 #include "gx_texwatch.inl"
 static uint64_t readable_prefix(const uint8_t *p, uint64_t n);
-static uint64_t g_up_need;                        // how many bytes of a buffer its reader's view covers (0: all)
+// A buffer's bytes copied for a draw (buffer_address, buffer_address_range, constants). The game can free the memory under
+// a buffer that a command list it replays still binds: on 2026-12-16 a cinematic's map was unloaded, the next frame's
+// list bound a 249 KB shader-resource buffer that was gone, and a plain memcpy crashed the game. What cannot be read goes
+// up as zeros. title: the bytes are in the title's memory (our own memory is copied plainly).
+static void title_snapshot(uint8_t *dst, const uint8_t *src, uint64_t n, bool title) {
+    if (!title) { memcpy(dst, src, n); return; }
+    title_read_guard();
+    if (safe_copy(dst, src, n)) return;
+    uint64_t ok = readable_prefix(src, n);
+    if (!safe_copy(dst, src, ok)) ok = 0;
+    memset(dst + ok, 0, n - ok);
+    static volatile int32_t lg;
+    int32_t k = __atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED);
+    if (k <= 8 || (k & (k - 1)) == 0)
+        hlog("own: a draw's buffer at %llx (%llu B) is gone or ends early (freed under a replayed command list; %d so far): "
+             "%llu B copied, zeros for the rest", (unsigned long long)(uintptr_t)src, (unsigned long long)n, (int)k, (unsigned long long)ok);
+}
+static uint64_t g_up_need;                       // how many bytes of a buffer its reader's view covers (0: all)
 static uint64_t g_ring_reads;                    // copies the GPU made out of the rings (ring_read)
 // A buffer placed in one of the game's rings, read on the GPU only (the light lists of the tiled lighting, 224 bytes a
 // light): the GPU copies what the view covers out of the ring when the list gets there. On the console the GPU reads
@@ -2426,7 +2450,7 @@ static bool buffer_address(DList *l, GxResource *r, uint64_t offset, uint64_t wa
         uint64_t o = ring_alloc(n, 256);
         if (r->addr && copy_later() && (state == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER || state == D3D12_RESOURCE_STATE_INDEX_BUFFER))
             cp_add(G.ring_cpu + o, res_cpu(r) + offset, n, g_prof_on > 1 ? bytes_hash(res_cpu(r) + offset, n) | 1 : 0);
-        else memcpy(G.ring_cpu + o, res_cpu(r) + offset, n);
+        else title_snapshot(G.ring_cpu + o, res_cpu(r) + offset, n, r->addr != 0);
         if (!offset) late_note(r, o, n);
         g_snap_cache.put(key, o);
         *va = G.ring_gpu + o;
@@ -2463,7 +2487,7 @@ static bool buffer_address_range(DList *l, GxResource *r, uint64_t offset, uint6
     if (r->addr) late_src_note(res_cpu(r) + offset + lo, hi - lo, 0);
     if (r->addr && copy_later())                  // vertex data in the title's memory: copied by the worker
         cp_add(G.ring_cpu + o + lo, res_cpu(r) + offset + lo, hi - lo, g_prof_on > 1 ? bytes_hash(res_cpu(r) + offset + lo, hi - lo) | 1 : 0);
-    else memcpy(G.ring_cpu + o + lo, res_cpu(r) + offset + lo, hi - lo);
+    else title_snapshot(G.ring_cpu + o + lo, res_cpu(r) + offset + lo, hi - lo, r->addr != 0);
     g_snap_cache.put(key, o);
     *va = G.ring_gpu + o;
     *size = hi;
@@ -2945,7 +2969,7 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
                 if (!reuse) {
                     o = ring_alloc(n, 256);
                     late_src_note(res_cpu(cb) + off, n, cb->addr ? 1 : 2);
-                    memcpy(G.ring_cpu + o, res_cpu(cb) + off, n);
+                    title_snapshot(G.ring_cpu + o, res_cpu(cb) + off, n, cb->addr != 0);
                     if (key) g_snap_cache.put(key, o);
                     G.snapshots++;
                     G.snap_bytes += n;
