@@ -247,6 +247,64 @@ static void untile_async(DList *l, GxResource *r, GpuRes *g) {
     }
     UT.cv.notify_one();
 }
+// A texture a draw is about to sample before any of it reached the GPU (its first untiling still queued or running):
+// it is finished before the draw. Without this the draw sampled an empty (zero) texture: mission 1's ending cutscene
+// cuts to the ship and for two frames its upper hull is gone (its material discards where the alpha is 0) until the
+// workers catch up; ~700 such bindings in that cutscene, ~20000 while a checkpoint loads. The render thread runs a
+// queued job itself (up to GUARDIANS_UNTILE_NOW_MS, default 12, a frame); past that the job moves to the front of the
+// workers' queue and the render thread waits for it (up to GUARDIANS_UNTILE_WAIT_MS more, default 20): the workers do
+// those in parallel. 0 / 0 turns it off. Returns true when the texture is up now.
+static uint64_t g_untile_now_frame, g_untile_now_jobs, g_untile_now_waits, g_untile_now_over;
+static double g_untile_now_ms, g_untile_wait_ms, g_untile_now_ms_all;
+static bool untile_now(DList *l, GxResource *r, GpuRes *g) {
+    static double run_budget = -1, wait_budget = -1;
+    if (run_budget < 0) {
+        char v[16] = {};
+        run_budget = env_get("GUARDIANS_UNTILE_NOW_MS", v, sizeof v) ? atof(v) : 12.0;
+        wait_budget = env_get("GUARDIANS_UNTILE_WAIT_MS", v, sizeof v) ? atof(v) : 20.0;
+    }
+    UntileJob *j = g->ujob;
+    if (!j || (run_budget <= 0 && wait_budget <= 0)) return false;
+    if (!__atomic_load_n(&j->done, __ATOMIC_ACQUIRE)) {
+        if (g_untile_now_frame != G.frames) { g_untile_now_frame = G.frames; g_untile_now_ms = 0; g_untile_wait_ms = 0; }
+        double t0 = now_s();
+        bool mine = false, queued = false;
+        {
+            std::lock_guard<std::mutex> lk(UT.lock);
+            auto it = std::find(UT.queue.begin(), UT.queue.end(), j);
+            if (it != UT.queue.end()) {
+                queued = true;
+                UT.queue.erase(it);
+                if (g_untile_now_ms < run_budget) mine = true;    // run here
+                else UT.queue.push_front(j);                     // first for the workers
+            }
+        }
+        if (mine) {                                // as a worker would (untile_worker)
+            untile_run(j);
+            InterlockedIncrement64(&UT.jobs_done);
+            InterlockedAdd64(&UT.bytes_done, (LONG64)j->total);
+            __atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
+            InterlockedDecrement(&UT.in_flight);
+            ujob_release(j);                       // (the worker's reference)
+            g_untile_now_jobs++;
+            double ms = (now_s() - t0) * 1e3;
+            g_untile_now_ms += ms;
+            g_untile_now_ms_all += ms;
+        } else {
+            if (queued) UT.cv.notify_all();
+            if (g_untile_wait_ms >= wait_budget) { g_untile_now_over++; return false; }
+            double left = (wait_budget - g_untile_wait_ms) / 1e3;
+            while (!__atomic_load_n(&j->done, __ATOMIC_ACQUIRE) && now_s() - t0 < left) SwitchToThread();
+            double ms = (now_s() - t0) * 1e3;
+            g_untile_wait_ms += ms;
+            g_untile_now_ms_all += ms;
+            g_untile_now_waits++;
+        }
+        if (!__atomic_load_n(&j->done, __ATOMIC_ACQUIRE)) return false;
+    }
+    untile_async(l, r, g);                         // its result up (the copies come before the draw)
+    return !g->sub_up.empty();
+}
 // a texture going away: its job (if any) is dropped (the worker skips or finishes it and the last reference frees it)
 static void untile_forget(GpuRes *g) {
     if (g && g->ujob) { ujob_release(g->ujob); g->ujob = NULL; }

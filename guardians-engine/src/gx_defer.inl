@@ -220,6 +220,7 @@ static void replay(GxContext *imm, const CmdStream *s, int depth, bool bundle = 
         if (cmd.slot == SLOT_REC_WRITE) {         // the bytes a recorded Map / UpdateSubresource wrote, at this point
             GxResource *r = (GxResource *)cmd.a[0];
             if (dump_capturing()) hlog("own: dump ev recorded write into %p replayed (%llu B)", (void *)r, (unsigned long long)cmd.a[3]);
+            cb_late_take(r);                              // (the draws before this write read what was there before it)
             memcpy(res_cpu(r) + cmd.a[2], (const void *)cmd.a[1], (size_t)cmd.a[3]);
             res_mark_dirty(r);
             continue;

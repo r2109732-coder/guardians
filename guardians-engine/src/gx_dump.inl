@@ -190,6 +190,18 @@ static void dump_draws_log() {
     g_dq.clear();
     g_dq_pairs.clear();
 }
+// GUARDIANS_DUMP_AFTER_SIZE=<w>x<h>:<n>[:<s>]: the frame dump n frames after the game first draws into a render target
+// of that size (from s seconds on: a resolution change; the replays drift by seconds, this does not)
+static uint64_t g_dump_arm_frame;
+static void dump_size_seen(uint32_t w, uint32_t h) {
+    static int on = -1;
+    static uint32_t ww, hh, nn;
+    static double from;
+    if (on < 0) { char v[48] = {}; on = env_get("GUARDIANS_DUMP_AFTER_SIZE", v, sizeof v) && sscanf(v, "%ux%u:%u:%lf", &ww, &hh, &nn, &from) >= 3; }
+    if (!on || g_dump_arm_frame || w != ww || h != hh || now_s() < from) return;
+    g_dump_arm_frame = G.frames + nn;
+    hlog("own: a %ux%u render target: frame dump at frame %llu", w, h, (unsigned long long)g_dump_arm_frame);
+}
 static void dump_init() {
     char v[32];
     if (env_get("GUARDIANS_DUMP_AT", v, sizeof v)) { D.at = atof(v); D.state = 1; hlog("own: frame dump armed for t >= %.1f s", D.at); }
@@ -571,6 +583,7 @@ static void dump_present(DList *l, GxResource *presented) {
         D.state = 1;
         hlog("own: frame dump armed by a flash (GUARDIANS_LUMA_DUMP)");
     }
+    if (g_dump_arm_frame && g_dump_arm_frame != ~0ull && D.state == 0 && G.frames >= g_dump_arm_frame) { D.state = 1; D.at = 0; g_dump_arm_frame = ~0ull; }
     if (D.state == 1 && now_s() >= D.at) { D.state = 2; D.cur = NULL; D.seq = 0; hlog("own: frame dump: capturing frame %llu", (unsigned long long)G.frames); return; }
     if (D.state != 2) return;
     if (D.cur) dump_shot(l, D.cur, "last");

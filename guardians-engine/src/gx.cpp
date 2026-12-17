@@ -738,6 +738,7 @@ static HRESULT STDMETHODCALLTYPE dev_create_placement_buffer(GxDevice *d, const 
     return S_OK;
 }
 static void pm_queue(GxResource *r);               // gx_render.inl: its D3D12 resource made ahead
+static void dump_size_seen(uint32_t w, uint32_t h);   // (gx_dump.inl: GUARDIANS_DUMP_AFTER_SIZE)
 static HRESULT STDMETHODCALLTYPE dev_create_placement_tex2d(GxDevice *d, const D3D11_TEXTURE2D_DESC *desc, UINT tile, UINT pitch, void *addr, void **out) {
     if (!desc) return E_INVALIDARG;
     GxResource *r = new_resource(d, 3);
@@ -785,6 +786,7 @@ static HRESULT STDMETHODCALLTYPE dev_create_placement_tex3d(GxDevice *d, const D
 // depth buffers are never compressed (cleared tiles hold the clear depth), so every tile is "expanded": the HTILE ranges
 // are noted here, and shaders that read one get a buffer that says so (htile_srv; the values AMD's own drivers use for an
 // uncompressed HTILE: Z only 0xfffc000f, with stencil 0xfffff3ff). GUARDIANS_HTILE=0: the game's HTILE as it is (test).
+static void dump_size_seen(uint32_t w, uint32_t h);   // (gx_dump.inl: GUARDIANS_DUMP_AFTER_SIZE)
 static void htile_expand(GxResource *r) {
     static int on = -1;
     if (on < 0) { char v[8] = {}; on = !(env_get("GUARDIANS_HTILE", v, sizeof v) && v[0] == '0'); if (!on) hlog("own: GUARDIANS_HTILE=0: depth targets' HTILE left as it is"); }
@@ -1541,6 +1543,7 @@ static HRESULT STDMETHODCALLTYPE ctx_map(GxContext *, GxResource *r, UINT sub, U
                  r->dim == 1 ? r->bd.CPUAccessFlags : r->dim == 3 ? r->t2.CPUAccessFlags : 0u, r->g ? (int)r->g->gpu_written : -1,
                  from);
     }
+    if (type == D3D11_MAP_WRITE_DISCARD) cb_late_take(r);   // (the draws before it keep what it had: gx_render.inl)
     res_mark_dirty(r);
     m->RowPitch = r->addr && r->pitch ? r->pitch : rp;
     m->DepthPitch = dp;
@@ -1595,6 +1598,7 @@ static void STDMETHODCALLTYPE ctx_update_subresource(GxContext *, GxResource *r,
     size_t off; UINT rp, dp;
     size_t sz = res_sub_layout(r, sub, &off, &rp, &dp);
     uint8_t *dst = res_cpu(r) + off;
+    cb_late_take(r);                    // (draws before this read what was there before it: gx_render.inl)
     res_mark_dirty(r);
     if (r->dim == 1) {
         UINT x0 = box ? box->left : 0, x1 = box ? box->right : r->bd.ByteWidth;
@@ -1772,6 +1776,7 @@ static void STDMETHODCALLTYPE ctx_set_targets(GxContext *c, UINT n, GxView *cons
     RState *rs = ctx_rs(c);
     for (UINT i = 0; i < 8; i++) set_ref(rs->rtv[i], i < n && pp ? pp[i] : (GxView *)NULL);
     rs->nrtv = n > 8 ? 8 : n;
+    if (rs->rtv[0] && rs->rtv[0]->res && rs->rtv[0]->res->dim == 3) dump_size_seen(rs->rtv[0]->res->t2.Width, rs->rtv[0]->res->t2.Height);
     set_ref(rs->dsv, dsv);
     if (dump_capturing()) {                       // the frame dump: every render-target binding and where it came from
         char line[512], from[64];
@@ -2243,14 +2248,56 @@ static HRESULT STDMETHODCALLTYPE dma_lz_decompress(GxDma *m, void *dst, const vo
     addr_written((uint64_t)dst, got);
     return S_OK;
 }
+static volatile int64_t g_dma_tex_copies;          // DMA CopyResource of textures done (dma_copy_resource)
 static void STDMETHODCALLTYPE dma_copy_resource(GxDma *m, GxResource *dst, GxResource *src) {
     __atomic_add_fetch(&m->copies, 1, __ATOMIC_RELAXED);
     if (dump_capturing()) hlog("own: dump ev DMA copy %p <- %p", (void *)dst, (void *)src);
     if (!dst || !src) return;
     size_t n = dst->dim == 1 && src->dim == 1 ? (dst->bd.ByteWidth < src->bd.ByteWidth ? dst->bd.ByteWidth : src->bd.ByteWidth) : 0;
     if (!n) {
-        static volatile int32_t once;
-        if (!__atomic_fetch_add(&once, 1, __ATOMIC_RELAXED)) hlog("own: DMA CopyResource of textures not done yet (dim %u <- %u)", dst->dim, src->dim);
+        // Textures (2026-12-16): the game's texture streaming moves and fills textures with these copies (mission 1's
+        // ending cutscene: Halsey's face textures). Not done before, the destination kept what its memory held - an icy
+        // rock on parts of her face for the whole close-up. Two textures of the same description and tiling have the
+        // same layout, so the console's DMA engine copies the bytes as they are: so here, then the destination goes up again.
+        bool same = dst->dim == src->dim && dst->dim >= 2 && dst->addr && src->addr && dst->tile == src->tile && dst->pitch == src->pitch &&
+                    (dst->dim == 3 ? dst->t2.Width == src->t2.Width && dst->t2.Height == src->t2.Height && dst->t2.MipLevels == src->t2.MipLevels &&
+                                     dst->t2.ArraySize == src->t2.ArraySize
+                     : dst->dim == 4 ? dst->t3.Width == src->t3.Width && dst->t3.Height == src->t3.Height && dst->t3.Depth == src->t3.Depth &&
+                                       dst->t3.MipLevels == src->t3.MipLevels
+                     : dst->t1.Width == src->t1.Width && dst->t1.MipLevels == src->t1.MipLevels && dst->t1.ArraySize == src->t1.ArraySize);
+        uint64_t sd = 0, ss = 0;
+        if (same) {
+            typedef uint64_t (*size_fn)(void *);
+            void *xd = xg_computer(dst), *xs = xg_computer(src);
+            if (xd) sd = ((size_fn)(*(void ***)xd)[3])(xd);
+            if (xs) ss = ((size_fn)(*(void ***)xs)[3])(xs);
+            if (xd) xg_release(xd);
+            if (xs) xg_release(xs);
+        }
+        static volatile int32_t lg;
+        if (same && sd && sd == ss) {
+            if (src->g && src->g->gpu_written) {         // the GPU drew the source: title memory does not have that
+                if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 16)
+                    hlog("own: DMA CopyResource of a texture the GPU drew (%llu B at %llx -> %llx): its memory copied as it is", (unsigned long long)sd,
+                         (unsigned long long)src->addr, (unsigned long long)dst->addr);
+            }
+            if (!safe_copy(res_cpu(dst), res_cpu(src), sd)) {
+                if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 16)
+                    hlog("own: DMA CopyResource of a texture: %llu B at %llx not readable, not copied", (unsigned long long)sd, (unsigned long long)src->addr);
+                return;
+            }
+            addr_written(dst->addr, sd);
+            int64_t k = __atomic_add_fetch(&g_dma_tex_copies, 1, __ATOMIC_RELAXED);
+            if (k <= 8 || (k & (k - 1)) == 0)
+                hlog("own: DMA CopyResource of a texture (%ux%u, %u mips, format %u, tile %u): %llu B %llx -> %llx; %lld so far", dst->dim == 3 ? dst->t2.Width : 0u,
+                     dst->dim == 3 ? dst->t2.Height : 0u, dst->dim == 3 ? dst->t2.MipLevels : 0u, dst->dim == 3 ? (unsigned)dst->t2.Format : 0u, dst->tile,
+                     (unsigned long long)sd, (unsigned long long)src->addr, (unsigned long long)dst->addr, (long long)k);
+            return;
+        }
+        if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 16)
+            hlog("own: DMA CopyResource not done: dim %u <- %u, %ux%u <- %ux%u, tile %u <- %u, layout %llu <- %llu B", dst->dim, src->dim,
+                 dst->dim == 3 ? dst->t2.Width : 0u, dst->dim == 3 ? dst->t2.Height : 0u, src->dim == 3 ? src->t2.Width : 0u, src->dim == 3 ? src->t2.Height : 0u,
+                 dst->tile, src->tile, (unsigned long long)sd, (unsigned long long)ss);
         return;
     }
     if (src->g && src->g->gpu_written) {          // the GPU wrote the source: title memory does not have it (yet)
@@ -2259,6 +2306,7 @@ static void STDMETHODCALLTYPE dma_copy_resource(GxDma *m, GxResource *dst, GxRes
             hlog("own: DMA copy from a buffer the GPU wrote (%u B at %llx -> %llx, dst usage %u cpu %x)", (unsigned)n,
                  (unsigned long long)src->addr, (unsigned long long)dst->addr, dst->bd.Usage, dst->bd.CPUAccessFlags);
     }
+    cb_late_take(dst);
     memcpy(res_cpu(dst), res_cpu(src), n);
     res_mark_dirty(dst);
     if (dst->addr) addr_written(dst->addr, n);
@@ -3070,6 +3118,12 @@ static DWORD WINAPI status_thread(LPVOID) {
              (long long)g_ind_cpu, (long long)g_ind_shared, (long long)g_ind_cpu_empty, (long long)g_ind_gpu, (long long)g_ind_late_filled,
              (long long)g_ind_late_checked, (long long)g_fence_ins_imm, (long long)g_fence_ins_def, (long long)g_fence_ins_dma,
              (long long)g_fence_ask_imm, (long long)g_fence_ask_imm_pending, (long long)g_fence_ask_other, (long long)g_tw_passes, (long long)g_tw_ms, (long long)g_tw_mb, (long long)g_tw_found);
+        hlog("own: streaming: textures finished for a draw that samples them: %llu untiled here, %llu waited for (%.0f ms in all); "
+             "sampled before their first untiling finished anyway (over the frame's budget, or still running): %llu",
+             (unsigned long long)g_untile_now_jobs, (unsigned long long)g_untile_now_waits, g_untile_now_ms_all, (unsigned long long)g_tex_unready_binds);
+        hlog("own: streaming: textures made over another one's memory with the same size and format, sent up again: %llu", (unsigned long long)g_share_reuploads);
+        hlog("own: constants: %llu windows copied when their list closed, %llu copied early for a write", (unsigned long long)g_cb_late_n,
+             (unsigned long long)g_cb_late_taken);
     }
     return 0;
 }
