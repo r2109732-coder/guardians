@@ -147,6 +147,13 @@ struct GxShader : GxObj {
     uint8_t *orig;                      // the game's own bytecode, as given (the pipeline cache's recipes: gx_psocache.inl)
     uint32_t orig_len;
     uint64_t orig_hash;
+    // a geometry shader made with stream output (CreateGeometryShaderWithStreamOutput): its layout as D3D12 takes it
+    // (the entries' names kept in so_names), the buffers' strides, the rasterized stream; so_hash 0: none (gx_so.inl)
+    std::vector<D3D12_SO_DECLARATION_ENTRY> so_decl;
+    std::vector<std::string> so_names;
+    UINT so_strides[4] = {};
+    UINT so_nstrides = 0, so_rast = 0;
+    uint64_t so_hash = 0;
 };
 struct GxLayout : GxObj {
     std::vector<D3D11_INPUT_ELEMENT_DESC> elems;
@@ -1222,7 +1229,7 @@ static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T
 }
 static HRESULT STDMETHODCALLTYPE dev_create_vs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 12, c, n, out); }
 static HRESULT STDMETHODCALLTYPE dev_create_gs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 13, c, n, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *, const void *code, SIZE_T len, const void *decl, UINT ndecl, const UINT *strides, UINT nstrides,
+static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *dev, const void *code, SIZE_T len, const void *decl, UINT ndecl, const UINT *strides, UINT nstrides,
                                                  UINT rast, void *, void **out) {
     if (out) *out = NULL;
     {   // GUARDIANS_GS_SO_LOG=1 (diagnostic): each one asked for - its stream-output layout, the caller, the bytecode (data\logs\gsso-N.dxbc)
@@ -1251,7 +1258,43 @@ static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *, const void *code, 
         if (fake < 0) { char v[8] = {}; fake = env_get("GUARDIANS_GS_SO_FAKE", v, sizeof v) && v[0] == '1'; if (fake) hlog("own: GUARDIANS_GS_SO_FAKE=1 (test)"); }
         if (fake && code && len) return make_shader(NULL, 13, code, len, out);
     }
-    return E_NOTIMPL;                   // the game then draws those meshes the normal way (never used in mission 1)
+    // Made with its stream-output layout (gx_so.inl draws with it). Halo 5's are pass-throughs for points: a vertex shader
+    // skins each vertex and this writes it into the buffers SOSetTargets binds (mission 1's ending cutscene).
+    // GUARDIANS_GS_SO=0: refused as before (E_NOTIMPL).
+    static int so_on = -1;
+    if (so_on < 0) { char v[8] = {}; so_on = !(env_get("GUARDIANS_GS_SO", v, sizeof v) && v[0] == '0'); if (!so_on) hlog("own: GUARDIANS_GS_SO=0: geometry shaders with stream output refused"); }
+    if (!so_on || !code || !len || (ndecl && (!decl || !readable(decl, ndecl * sizeof(D3D11_SO_DECLARATION_ENTRY))))) return E_NOTIMPL;
+    void *made_obj = NULL;
+    HRESULT hr = make_shader(dev, 13, code, len, &made_obj);
+    if (FAILED(hr) || !made_obj) return FAILED(hr) ? hr : E_FAIL;
+    GxShader *s = (GxShader *)made_obj;
+    const D3D11_SO_DECLARATION_ENTRY *e = (const D3D11_SO_DECLARATION_ENTRY *)decl;
+    s->so_names.reserve(ndecl);                          // (no reallocation: the entries point into these strings)
+    for (UINT i = 0; i < ndecl; i++)
+        s->so_names.push_back(e[i].SemanticName && readable(e[i].SemanticName, 1) ? std::string(e[i].SemanticName) : std::string());
+    uint64_t h = 0x534f4c41594f5554ull;
+    for (UINT i = 0; i < ndecl; i++) {
+        D3D12_SO_DECLARATION_ENTRY x = {e[i].Stream, s->so_names[i].empty() ? NULL : s->so_names[i].c_str(), e[i].SemanticIndex,
+                                        e[i].StartComponent, e[i].ComponentCount, e[i].OutputSlot};
+        s->so_decl.push_back(x);
+        h = fnv(h, s->so_names[i].c_str(), s->so_names[i].size() + 1);
+        uint32_t f[5] = {x.Stream, x.SemanticIndex, x.StartComponent, x.ComponentCount, x.OutputSlot};
+        h = fnv(h, f, sizeof f);
+    }
+    s->so_nstrides = nstrides > 4 ? 4 : nstrides;
+    for (UINT i = 0; i < s->so_nstrides && strides && readable(strides, s->so_nstrides * 4); i++) s->so_strides[i] = strides[i];
+    s->so_rast = rast;
+    h = fnv(h, s->so_strides, sizeof s->so_strides);
+    h = fnv(h, &s->so_nstrides, 4);
+    h = fnv(h, &s->so_rast, 4);
+    s->so_hash = h | 1;
+    static volatile int32_t lg;
+    if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 16)
+        hlog("own: geometry shader %016llx made with stream output: %u entries (first %s%u, slot %u), strides %u %u %u %u, rasterized stream %d",
+             (unsigned long long)s->hash, ndecl, ndecl && !s->so_names[0].empty() ? s->so_names[0].c_str() : "-", ndecl ? e[0].SemanticIndex : 0u,
+             ndecl ? (unsigned)e[0].OutputSlot : 0u, s->so_strides[0], s->so_strides[1], s->so_strides[2], s->so_strides[3], (int)rast);
+    if (out) *out = s; else obj_release(s);
+    return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE dev_create_ps(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 15, c, n, out); }
 static HRESULT STDMETHODCALLTYPE dev_create_hs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 16, c, n, out); }
@@ -1742,6 +1785,26 @@ static void STDMETHODCALLTYPE ctx_set_targets(GxContext *c, UINT n, GxView *cons
     }
 }
 static void STDMETHODCALLTYPE ctx_set_fast_ib(GxContext *c, UINT fmt, GxResource *b) { ctx_set_ib(c, fmt, b, 0); }
+// SOSetTargets(n, buffers, offsets) (slot 38): the stream-output buffers for the draws that follow (gx_so.inl)
+static void STDMETHODCALLTYPE ctx_so_targets(GxContext *c, UINT n, GxResource *const *pp, const UINT *offs) {
+    RState *rs = ctx_rs(c);
+    rs->so_new = 0;
+    for (UINT i = 0; i < 4; i++) {
+        GxResource *r = i < n && pp ? pp[i] : NULL;
+        if (r && !is_ours(r)) r = NULL;
+        set_ref(rs->so[i], r);
+        rs->so_off[i] = i < n && offs ? offs[i] : 0;
+        if (r && rs->so_off[i] != 0xffffffffu) rs->so_new |= 1u << i;
+    }
+    static volatile int32_t lg;
+    if (n && pp && pp[0] && __atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 8) {
+        uint64_t ra = (uint64_t)__builtin_return_address(0);
+        GxResource *r = rs->so[0];
+        hlog("own: SOSetTargets(%u): %p (%u B, bind %#x, at %llx) offset %d%s, from %s%llx", n, (void *)r, r ? r->bd.ByteWidth : 0u, r ? r->bd.BindFlags : 0u,
+             r ? (unsigned long long)r->addr : 0ull, (int)rs->so_off[0], n > 1 && pp[1] ? " and more" : "",
+             ra >= 0x140000000ull && ra < 0x146639000ull ? "game+" : "", (unsigned long long)(ra >= 0x140000000ull && ra < 0x146639000ull ? ra - 0x140000000ull : ra));
+    }
+}
 // OMSetRenderTargetsAndUnorderedAccessViews(n, rtvs, dsv, uav start, uav count, uavs, counts) (slot 35, D3D11's
 // arguments): 0xffffffff counts keep what is bound. The UAVs are the graphics stages' u0-7.
 static void STDMETHODCALLTYPE ctx_om_targets_uavs(GxContext *c, UINT n, GxView *const *pp, GxView *dsv, UINT ustart, UINT nu, GxView *const *ppu, const UINT *) {
@@ -3067,7 +3130,7 @@ static void vt_init() {
     SET(1, 13, ctx_set_shader<ST_VS>); SET(1, 61, ctx_set_shader<ST_HS>); SET(1, 65, ctx_set_shader<ST_DS>);
     SET(1, 25, ctx_set_shader<ST_GS>); SET(1, 11, ctx_set_shader<ST_PS>); SET(1, 70, ctx_set_shader<ST_CS>);
     SET(1, 19, ctx_set_layout); SET(1, 20, ctx_set_vbs); SET(1, 21, ctx_set_ib);
-    SET(1, 34, ctx_set_targets); SET(1, 36, ctx_set_blend); SET(1, 37, ctx_set_depth); SET(1, 44, ctx_set_raster);
+    SET(1, 34, ctx_set_targets); SET(1, 38, ctx_so_targets); SET(1, 36, ctx_set_blend); SET(1, 37, ctx_set_depth); SET(1, 44, ctx_set_raster);
     SET(1, 45, ctx_set_viewports); SET(1, 46, ctx_set_scissors); SET(1, 69, ctx_set_uavs);
     SET(1, 15, ctx_draw); SET(1, 14, ctx_draw_indexed); SET(1, 23, ctx_draw_instanced); SET(1, 22, ctx_draw_indexed_instanced);
     SET(1, 42, ctx_dispatch); SET(1, 43, ctx_dispatch_indirect); SET(1, 51, ctx_clear_rtv); SET(1, 54, ctx_clear_dsv); SET(1, 52, ctx_clear_uav_uint);

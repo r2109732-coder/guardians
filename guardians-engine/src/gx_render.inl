@@ -1970,6 +1970,9 @@ struct RState {
     UINT nsc;
     GxQuery *pred;                               // SetPredication: the game's draws skipped when its result equals pred_value
     BOOL pred_value;
+    GxResource *so[4];                           // SOSetTargets: stream-output buffers (gx_so.inl)
+    UINT so_off[4];                              // their offsets (0xffffffff: on from where the last output stopped)
+    uint32_t so_new;                             // bit i: so_off[i] given, put into its counter at the next draw
 };
 static void *const *g_vt_def_ptr();
 // only our own objects are bound: anything else (a signature not as assumed) is reported once and ignored
@@ -2081,6 +2084,7 @@ static uint64_t gfx_key(const RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, c
     uint64_t h = 1469598103934665603ull;
     h = fnv(h, &so, 1);
     for (int s = 0; s < 5; s++) { uint64_t k = rs->st[s].shader ? rs->st[s].shader->hash : 0; h = fnv(h, &k, 8); }
+    if (rs->st[ST_GS].shader && rs->st[ST_GS].shader->so_hash) h = fnv(h, &rs->st[ST_GS].shader->so_hash, 8);   // (gx_so.inl)
     uint64_t lk = rs->layout ? rs->layout->hash : 0;
     h = fnv(h, &lk, 8);
     const void *states[3] = {rs->blend, rs->depth, rs->raster};
@@ -2094,6 +2098,7 @@ static uint64_t gfx_key(const RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, c
     h = fnv(h, &depth_always, 1);
     return h;
 }
+static void so_desc(const GxShader *gs, D3D12_STREAM_OUTPUT_DESC &so);   // (gx_so.inl)
 // Its D3D12 description. logs: 0 at a draw (with the draw's bindings), 1 made ahead by the cache's threads (the shader
 // fixes only), 2 none.
 static void gfx_desc(const RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, const DXGI_FORMAT *rtf, UINT nrt, DXGI_FORMAT dsf, UINT samples,
@@ -2102,6 +2107,7 @@ static void gfx_desc(const RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, cons
     d.pRootSignature = G.rs_gfx;
     d.VS = bc(rs->st[ST_VS].shader); d.HS = bc(rs->st[ST_HS].shader); d.DS = bc(rs->st[ST_DS].shader);
     d.GS = bc(rs->st[ST_GS].shader); d.PS = bc(rs->st[ST_PS].shader);
+    so_desc(rs->st[ST_GS].shader, d.StreamOutput);   // a geometry shader made with stream output: its layout
     {   // the pixel shader reads inputs the vertex stage does not write (gx_link.inl)
         const GxShader *pre = rs->st[ST_GS].shader ? rs->st[ST_GS].shader : rs->st[ST_DS].shader ? rs->st[ST_DS].shader : rs->st[ST_VS].shader;
         std::string what;
@@ -2219,7 +2225,8 @@ static ID3D12PipelineState *gfx_pso(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE pt
     uint64_t h = gfx_key(rs, ptype, rtf, nrt, dsf, samples, g_so_on, g_exp_depth_always);
     auto it = G.psos.find(h);
     if (it != G.psos.end()) return it->second;
-    bool plain = !g_so_on && !g_exp_depth_always;   // (the test switches' pipelines are not kept)
+    bool plain = !g_so_on && !g_exp_depth_always &&   // (the test switches' pipelines are not kept, nor stream-output ones:
+                 !(rs->st[ST_GS].shader && rs->st[ST_GS].shader->so_hash);   //  a recipe does not carry the layout)
     ID3D12PipelineState *pre = NULL;
     bool ns = false;
     uint64_t check = 0;
@@ -3321,6 +3328,7 @@ static void note_first_gpu_write(GxResource *r, const char *how) {   // (diagnos
 static thread_local UINT g_ind_off;
 static thread_local bool g_ind_indexed;
 #include "gx_bbox.inl"
+#include "gx_so.inl"
 static ID3D12CommandSignature *g_sig_draw[2];
 // GUARDIANS_LUMA=1 (diagnostic): each frame's (VS, PS) pairs with their draw counts, first render target and blend,
 // kept for the last 160 frames, so a flash the brightness probe finds (gx.cpp luma_read) can be told apart by what
@@ -3720,7 +3728,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     }
     struct ExpGuard { RState *rs; GxShader **saved; bool on; ~ExpGuard() { if (on) for (int s = 0; s < 5; s++) rs->st[s].shader = saved[s]; } }
         exp_guard{rs, exp_saved, exp_on};
-    bool so_this = dump_so_wanted(rs->st[ST_VS].shader ? rs->st[ST_VS].shader->hash : 0);
+    bool so_this = !(rs->st[ST_GS].shader && rs->st[ST_GS].shader->so_hash) && dump_so_wanted(rs->st[ST_VS].shader ? rs->st[ST_VS].shader->hash : 0);
     g_so_on = so_this;
     uint64_t pt_pso = prof_begin();
     ID3D12PipelineState *pso = gfx_pso(rs, ptype, rtf, nrt, dsf, samples);
@@ -4215,6 +4223,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
                          rs->st[ST_PS].shader ? (unsigned long long)rs->st[ST_PS].shader->hash : 0ull);
         l->SetMarker(0, mk, (UINT)(n + 1) * 2);
     }
+    bool game_so = so_bind(l, rs);                 // its geometry shader streams out into the SOSetTargets buffers (gx_so.inl)
     bool predicated = oq_predicate_begin(l, rs->pred, rs->pred_value);   // under the game's SetPredication: skipped on the GPU (gx_query.inl)
     flare_quad_note(rs, k, a, b);                  // (GUARDIANS_FLARE_DIAG)
     light_test_note(rs, k, a, b);                  // (GUARDIANS_LIGHT_DIAG)
@@ -4242,6 +4251,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     }
     if (predicated) oq_predicate_end(l);
     gp_after(l);
+    if (game_so) so_unbind(l);
     if (!stencil_back.empty()) l->ResourceBarrier((UINT)stencil_back.size(), stencil_back.data());
     dump_draw_end(l, q);
     if (so_this) dump_so_end(l);

@@ -67,6 +67,7 @@ static size_t ptr_bytes(unsigned slot, int i, const uint64_t *a) {
     case 20:                                                         // IASetVertexBuffers(start, n, pp, strides, offsets)
         return i == 2 ? (size_t)n32 * 8 : (i == 3 || i == 4) ? (size_t)n32 * 4 : 0;
     case 34: return i == 1 ? (size_t)(uint32_t)a[0] * 8 : 0;         // OMSetRenderTargets(n, pp, dsv)
+    case 38: return i == 1 ? (size_t)(uint32_t)a[0] * 8 : i == 2 ? (size_t)(uint32_t)a[0] * 4 : 0;   // SOSetTargets(n, pp, offsets)
     case 36: return i == 1 ? 16 : 0;                                 // OMSetBlendState(state, factor, mask)
     case 45: return i == 1 ? (size_t)(uint32_t)a[0] * 24 : 0;        // RSSetViewports(n, viewports)
     case 46: return i == 1 ? (size_t)(uint32_t)a[0] * 16 : 0;        // RSSetScissorRects(n, rects)
