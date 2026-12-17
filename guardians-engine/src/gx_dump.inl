@@ -459,6 +459,24 @@ static void dump_write() {
                     hlog("own: dump %03u %s probe (%u,%u): %g %g %g", s.seq, s.what, px, py, r, g, bl);
                 }
             }
+            if (s.quiet && cf >= 27 && cf <= 30) {    // (GUARDIANS_PROBE_RGBA8=1) an RGBA8 target's probed pixel, and a 9x3 block around it
+                float pfx = 2, pfy = 2;
+                char v[48] = {};
+                if (env_get("GUARDIANS_PROBE", v, sizeof v) && v[0]) sscanf(v, "%f,%f", &pfx, &pfy);
+                if (pfx <= 1 && pfy <= 1) {
+                    uint32_t px = (uint32_t)(pfx * w), py = (uint32_t)(pfy * h);
+                    if (px >= w - 4) px = w - 5;
+                    if (px < 4) px = 4;
+                    if (py >= h - 1) py = h - 2;
+                    if (py < 1) py = 1;
+                    char line[400];
+                    int m = snprintf(line, sizeof line, "own: dump %03u %s probe (%u,%u) RGBA8:", s.seq, s.what, px, py);
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -4; dx <= 4; dx++)
+                            m += snprintf(line + m, sizeof line - m, " %08x", *(const uint32_t *)(p + (size_t)(py + dy) * s.fp.Footprint.RowPitch + (px + dx) * 4));
+                    hlog("%s", line);
+                }
+            }
             if (s.quiet) {
                 D3D12_RANGE none = {0, 0};
                 s.rb->Unmap(0, &none);

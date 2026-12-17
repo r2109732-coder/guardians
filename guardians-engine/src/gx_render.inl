@@ -3284,6 +3284,15 @@ static void dump_tex_gpu_log() {
                           same, looked, first, seen.size(), (void *)t.v->res->g, t.v->res->g ? (void *)t.v->res->g->r : NULL);
         }
         hlog("%s", line);
+        if (t.mips >= 1 && t.rows[0] * t.rowb[0] <= (4u << 20)) {   // small textures: mip 0 as raw rows (data\logs\dump\tex-<draw>-t<slot>-<w>x<h>-f<fmt>.bin)
+            wchar_t path[MAX_PATH + 96];
+            swprintf(path, sizeof path / sizeof *path, L"%lsdata\\logs\\dump\\tex-%d-t%u-%ux%u-f%u.bin", g_dir, t.q, t.slot, t.fp[0].Footprint.Width,
+                     t.rows[0], (unsigned)t.v->res->t2.Format);
+            if (FILE *f = _wfopen(path, L"wb")) {
+                for (UINT y = 0; y < t.rows[0]; y++) fwrite(p + t.fp[0].Offset + (UINT64)y * t.fp[0].Footprint.RowPitch, 1, (size_t)t.rowb[0], f);
+                fclose(f);
+            }
+        }
         D3D12_RANGE none = {0, 0};
         t.rb->Unmap(0, &none);
         t.rb->Release();
@@ -4238,8 +4247,12 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     if (so_this) dump_so_end(l);
     if (exp_dsv_after) dump_shot(l, exp_dsv_after, "dsv-after");
     if (exp_mode == 9 && q >= 0) {                // inf / NaN counts after every draw into an R11G11B10 target
+        static int rgba8 = -1;                    // GUARDIANS_PROBE_RGBA8=1: only RGBA8 targets (the HUD's), their probed pixel
+        if (rgba8 < 0) { char v[8] = {}; rgba8 = env_get("GUARDIANS_PROBE_RGBA8", v, sizeof v) && v[0] == '1'; }
         for (UINT i = 0; i < rs->nrtv && i < 8; i++)
-            if (rs->rtv[i] && rs->rtv[i]->res && (rtf[i] == DXGI_FORMAT_R11G11B10_FLOAT || rtf[i] == DXGI_FORMAT_R16_FLOAT)) {
+            if (rs->rtv[i] && rs->rtv[i]->res &&
+                (rgba8 ? (rtf[i] >= DXGI_FORMAT_R8G8B8A8_TYPELESS && rtf[i] <= DXGI_FORMAT_R8G8B8A8_UINT)
+                       : (rtf[i] == DXGI_FORMAT_R11G11B10_FLOAT || rtf[i] == DXGI_FORMAT_R16_FLOAT))) {
                 char w[48];
                 snprintf(w, sizeof w, "q%03d-rt%u-%016llx", q, i, rs->st[ST_PS].shader ? (unsigned long long)rs->st[ST_PS].shader->hash : 0ull);
                 dump_shot(l, rs->rtv[i]->res, w, true);

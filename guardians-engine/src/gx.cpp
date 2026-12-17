@@ -1108,6 +1108,7 @@ static void dxbc_checksum(const uint8_t *data, size_t size, uint32_t out[4]) {
     memcpy(out, st, 16);
 }
 #include "gx_tgsm.inl"
+#include "gx_unorm.inl"
 static volatile int64_t g_sig_ok, g_sig_bad;
 extern "C" int gx_shader_rewrite(uint32_t slot, const void **pcode, size_t *plen);   // shader_rewrite.c
 extern "C" void gx_shader_ops(int on);
@@ -1184,6 +1185,31 @@ static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T
         s->orig_len = (uint32_t)len;
         s->orig_hash = fnv(0x4f52494753484452ull, code, len) | 1;
     } else { free(s->orig); s->orig = NULL; }
+    if (stage == 15 && s->code) {                    // whole-number indices from 8-bit textures (gx_unorm.inl)
+        static int unorm_fix = -1;
+        if (unorm_fix < 0) { char v[8] = {}; unorm_fix = !(env_get("GUARDIANS_UNORM_FIX", v, sizeof v) && v[0] == '0'); }
+        uint64_t was = 0;                            // (its hash without the fix: the one earlier logs name)
+        if (l >= 32 && !memcmp(s->code, "DXBC", 4)) {
+            *(uint32_t *)(s->code + 24) = (uint32_t)l;
+            dxbc_checksum(s->code, l, (uint32_t *)(s->code + 4));
+            was = fnv(1469598103934665603ull, s->code, l);
+        }
+        std::vector<uint8_t> before;
+        static int unorm_log = -1;                   // GUARDIANS_UNORM_LOG=1: each changed shader as it was (data\logs\dump\unorm-<hash>.dxbc)
+        if (unorm_log < 0) { char v[8] = {}; unorm_log = env_get("GUARDIANS_UNORM_LOG", v, sizeof v) && v[0] == '1'; }
+        if (unorm_log) before.assign(s->code, s->code + l);
+        int k = unorm_fix ? shader_fix_unorm255(s->code, l) : 0;
+        if (k && unorm_log) {
+            wchar_t path[MAX_PATH + 64];
+            CreateDirectoryW(std::wstring(g_dir).append(L"data\\logs\\dump").c_str(), NULL);
+            swprintf(path, sizeof path / sizeof *path, L"%lsdata\\logs\\dump\\unorm-%016llx.dxbc", g_dir, (unsigned long long)was);
+            if (FILE *f = _wfopen(path, L"wb")) { fwrite(before.data(), 1, before.size(), f); fclose(f); }
+        }
+        static volatile int32_t lg;
+        if (k && __atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 64)
+            hlog("own: pixel shader %016llx: %d whole-number index test(s) from an 8-bit texture made tolerant (x255 -> x254.99)",
+                 (unsigned long long)was, k);
+    }
     if (l >= 32 && !memcmp(s->code, "DXBC", 4)) {
         *(uint32_t *)(s->code + 24) = (uint32_t)l;   // container size, then the checksum over what D3D12 gets
         dxbc_checksum(s->code, l, (uint32_t *)(s->code + 4));
