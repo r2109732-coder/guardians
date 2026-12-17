@@ -190,6 +190,24 @@ static void replay(GxContext *imm, const CmdStream *s, int depth, bool bundle = 
             RState *rs = ctx_rs(imm);
             GxView *cur[8];
             for (UINT i = 0; i < 8; i++) cur[i] = rs->rtv[i];
+            // ... unless it is not the size of those color targets while the bound one is (2026-12-16): the game drops
+            // its resolution for close-ups (3840x2160 -> 2688x1920, its own targets made again over the same memory)
+            // and the characters' bundle, recorded at the full size, kept its 3840x2160 depth buffer under 2688x1920
+            // color targets - Halsey's face was depth-tested against another buffer and lost whole triangles to the
+            // icy rock behind her (mission 1's ending cutscene). Depth-only bundles (the shadow casters) keep theirs.
+            auto size_of = [](const GxView *v, uint32_t *w, uint32_t *h) {
+                if (!v || !v->res || v->res->dim != 3) return false;
+                *w = v->res->t2.Width; *h = v->res->t2.Height;
+                return true;
+            };
+            uint32_t cw, ch, dw, dh, bw, bh;
+            if (dsv && rs->nrtv && size_of(rs->rtv[0], &cw, &ch) && size_of(dsv, &dw, &dh) && (dw != cw || dh != ch) &&
+                size_of(rs->dsv, &bw, &bh) && bw == cw && bh == ch) {
+                static volatile int32_t lg;
+                if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 8)
+                    hlog("own: a bundle's depth buffer (%ux%u) is not the size of the color targets it draws into (%ux%u): the bound one used", dw, dh, cw, ch);
+                dsv = rs->dsv;
+            }
             ((call8_t)imm->fast[34])(imm, rs->nrtv, (uint64_t)cur, (uint64_t)dsv, 0, 0, 0, 0);
             continue;
         }
