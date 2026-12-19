@@ -20,6 +20,7 @@ static struct {
     decltype(&avcodec_free_context) free_context;
     decltype(&avcodec_send_packet) send_packet;
     decltype(&avcodec_receive_frame) receive_frame;
+    decltype(&avcodec_flush_buffers) flush_buffers;
     decltype(&av_packet_alloc) packet_alloc;
     decltype(&av_packet_free) packet_free;
     decltype(&av_frame_alloc) frame_alloc;
@@ -72,13 +73,14 @@ bool xma_available() {
 #define GETU(f, n) F.f = (decltype(F.f))(void *)GetProcAddress(u, n)
     GETC(find_decoder, "avcodec_find_decoder"); GETC(alloc_context, "avcodec_alloc_context3"); GETC(open, "avcodec_open2");
     GETC(free_context, "avcodec_free_context"); GETC(send_packet, "avcodec_send_packet"); GETC(receive_frame, "avcodec_receive_frame");
+    GETC(flush_buffers, "avcodec_flush_buffers");
     GETC(packet_alloc, "av_packet_alloc"); GETC(packet_free, "av_packet_free"); GETC(version, "avcodec_version");
     GETU(frame_alloc, "av_frame_alloc"); GETU(frame_free, "av_frame_free"); GETU(frame_unref, "av_frame_unref");
     GETU(mallocz, "av_mallocz"); GETU(layout_default, "av_channel_layout_default"); GETU(log_set_callback, "av_log_set_callback");
     GETU(log_set_level, "av_log_set_level");
 #undef GETC
 #undef GETU
-    F.ok = F.find_decoder && F.alloc_context && F.open && F.free_context && F.send_packet && F.receive_frame && F.packet_alloc &&
+    F.ok = F.find_decoder && F.alloc_context && F.open && F.free_context && F.send_packet && F.receive_frame && F.flush_buffers && F.packet_alloc &&
            F.packet_free && F.frame_alloc && F.frame_free && F.frame_unref && F.mallocz && F.layout_default && F.version;
     if (!F.ok) { hlog("xma: the FFmpeg found lacks functions we use: XMA sounds play as silence"); return false; }
     unsigned v = F.version();
@@ -134,6 +136,16 @@ void xma_close(XmaDecoder *d) {
     delete d;
 }
 
+// the frames the decoder has ready, as interleaved 16-bit samples appended to out: how many
+static int take_frames(XmaDecoder *d, std::vector<int16_t> &out);
+// The end of the input: the decoder gives out what it held back (FFmpeg keeps the last 4096 samples of a stream until it
+// is told the stream is over), then starts afresh for whatever comes next. Returns the number of sample frames added.
+int xma_decode_end(XmaDecoder *d, std::vector<int16_t> &out) {
+    if (!d) return 0;
+    int added = F.send_packet(d->ctx, NULL) >= 0 ? take_frames(d, out) : 0;
+    F.flush_buffers(d->ctx);
+    return added;
+}
 // one 2048-byte packet in; every frame it completes comes out as interleaved 16-bit samples (appended to out).
 // Returns the number of sample frames added, or -1 if the decoder refused the packet.
 int xma_decode_packet(XmaDecoder *d, const uint8_t *packet, std::vector<int16_t> &out) {
@@ -146,6 +158,9 @@ int xma_decode_packet(XmaDecoder *d, const uint8_t *packet, std::vector<int16_t>
     d->pkt->data = NULL;
     d->pkt->size = 0;
     if (r < 0 && r != AVERROR(EAGAIN)) return -1;
+    return take_frames(d, out);
+}
+static int take_frames(XmaDecoder *d, std::vector<int16_t> &out) {
     int added = 0;
     while (F.receive_frame(d->ctx, d->frame) >= 0) {
         int n = d->frame->nb_samples, ch = d->channels;

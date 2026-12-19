@@ -115,6 +115,8 @@ struct XmaVoice {
     size_t pcm_pos = 0;
     float hist[2] = {0, 0};             // the SRC's last input frame before its position
     uint64_t packets = 0, frames_out = 0, starved = 0;
+    uint64_t due = 0, decoded = 0;       // sample frames since the decoder (re)started: what the packets hold, what came out
+    bool ended = false;                  // the input ran out and the decoder's last samples were taken
 };
 static XmaVoice g_voice[512];
 static uint8_t g_enabled[512];
@@ -142,11 +144,16 @@ static uint32_t xma_filled(const uint32_t *x) {         // decoded blocks the re
 }
 static int xma_channels(const uint32_t *x) { return (x[1] >> 29) & 1 ? 2 : 1; }
 static int xma_rate(const uint32_t *x) { static const int r[4] = {24000, 32000, 44100, 48000}; return r[(x[1] >> 27) & 3]; }
+static LONG apu_log_cap() {                             // GUARDIANS_APU_LOG=<n> (test): more than the first 40 voices logged
+    static LONG cap = -1;
+    if (cap < 0) { char v[16]; cap = GetEnvironmentVariableA("GUARDIANS_APU_LOG", v, sizeof v) ? atoi(v) : 40; }
+    return cap;
+}
 static void voice_reset(uint32_t i) {
     if (i >= 512) return;
     XmaVoice &v = g_voice[i];
     static volatile LONG n;
-    if (v.dec_tried && InterlockedIncrement(&n) <= 40)   // what each voice did (the first 40), for the starvation count
+    if (v.dec_tried && InterlockedIncrement(&n) <= apu_log_cap())   // what each voice did (the first 40), for the starvation count
         hlog("apu: XMA voice %u ended: %d ch %d Hz, %llu packets, %llu frames decoded, %llu SRC frames starved", i, v.channels, v.rate,
              (unsigned long long)v.packets, (unsigned long long)v.frames_out, (unsigned long long)v.starved);
     xma_close(v.dec);
@@ -179,11 +186,15 @@ static bool xma_feed(uint32_t i, uint32_t *x, XmaVoice &v) {
             hlog("apu: XMA context %u loops (count %u, start %u, end %u bits): not handled yet", i, (x[0] >> 12) & 0xff, x[3] & 0x3ffffff,
                  x[4] & 0x3ffffff);
         }
+        if (v.ended) { v.ended = false; v.due = v.decoded = 0; }   // more input after all
+        uint32_t frames = (p[0] >> 2) & 63;             // the XMA frames (512 samples each) that start in this packet
+        v.due += (uint64_t)frames * 512;
         int n = v.dec ? xma_decode_packet(v.dec, p, v.pcm) : -1;
         if (n < 0) {                                    // no decoder (or it refused the packet): its frames as silence
-            uint32_t frames = (p[0] >> 2) & 63;
             v.pcm.resize(v.pcm.size() + (size_t)frames * 512 * v.channels, 0);
+            n = (int)frames * 512;
         }
+        v.decoded += n;
         v.packets++;
         packet++;
         x[2] = (x[2] & ~0x3ffffffu) | (packet * 2048 * 8 + 32);
@@ -225,6 +236,23 @@ static void xma_fill(uint32_t i) {
     if (v.pcm_pos > 65536) { v.pcm.erase(v.pcm.begin(), v.pcm.begin() + v.pcm_pos); v.pcm_pos = 0; }
 }
 
+// The SRC wants more than the ring holds and no input is left: the sound is at its end. The decoder still holds its last
+// samples (xma_decode_end); silence makes up the rest of the length the packets say. The game ends a voice when its SRC
+// has gone through the sound's whole length: without the tail the last ~85 ms of every XMA sound were missing (all of a
+// short one) and its voice stayed, starving, until another sound took its place.
+static bool xma_end(uint32_t i) {
+    const uint32_t *x = xma_ctx(i);
+    if (!x || i >= 512) return false;
+    XmaVoice &v = g_voice[i];
+    if (v.ended || !v.packets || (x[0] & (3u << 20))) return false;
+    v.ended = true;
+    v.decoded += xma_decode_end(v.dec, v.pcm);
+    uint64_t want = v.due + 256;                        // (the interpolation looks past the last sample)
+    if (v.decoded < want) v.pcm.resize(v.pcm.size() + (size_t)(want - v.decoded) * v.channels, 0);
+    xma_fill(i);
+    return true;
+}
+
 // mix buffers of the graph being run
 static std::vector<std::array<float, 128>> g_mix(8192);
 
@@ -248,8 +276,19 @@ static bool run_src(Acp *a, uint32_t i, uint32_t mix0, uint32_t mix1) {
     uint32_t used = (uint32_t)(adv >> 18);              // input frames this frame takes
     uint32_t need = skip + used + 2;                   // and two more to interpolate towards
     if (xma_filled(x) * fpb < bpos + need) xma_fill(i);
+    if (xma_filled(x) * fpb < bpos + need) xma_end(i);
     if (xma_filled(x) * fpb < bpos + need) {
         v.starved++;
+        static int told;
+        if (v.starved == 375 && (told++ < 12 || apu_log_cap() > 40)) {   // a second without output: what the game left in its contexts
+            std::string t;
+            char w[16];
+            for (int k = 0; k < 16; k++) { snprintf(w, sizeof w, " %08x", x[k]); t += w; }
+            t += " |";
+            for (int k = 0; k < 8; k++) { snprintf(w, sizeof w, " %08x", s[k]); t += w; }
+            hlog("apu: voice %u starved for a second: %llu packets, %llu frames decoded, %zu samples held, filled %u of %u, needs %u frames; XMA | SRC:%s", i,
+                 (unsigned long long)v.packets, (unsigned long long)v.frames_out, v.pcm.size() - v.pcm_pos, xma_filled(x), b, bpos + need, t.c_str());
+        }
         post_msg(a, 4, i, 0);
         return false;
     }
