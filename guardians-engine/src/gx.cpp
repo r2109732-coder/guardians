@@ -739,6 +739,7 @@ static HRESULT STDMETHODCALLTYPE dev_create_placement_buffer(GxDevice *d, const 
 }
 static void pm_queue(GxResource *r);               // gx_render.inl: its D3D12 resource made ahead
 static void dump_size_seen(uint32_t w, uint32_t h);   // (gx_dump.inl: GUARDIANS_DUMP_AFTER_SIZE)
+static void tex_log(const char *what, const GxView *v, uint64_t sh);   // (gx_render.inl: GUARDIANS_LOG_TEX)
 static HRESULT STDMETHODCALLTYPE dev_create_placement_tex2d(GxDevice *d, const D3D11_TEXTURE2D_DESC *desc, UINT tile, UINT pitch, void *addr, void **out) {
     if (!desc) return E_INVALIDARG;
     GxResource *r = new_resource(d, 3);
@@ -1777,6 +1778,7 @@ static void STDMETHODCALLTYPE ctx_set_targets(GxContext *c, UINT n, GxView *cons
     for (UINT i = 0; i < 8; i++) set_ref(rs->rtv[i], i < n && pp ? pp[i] : (GxView *)NULL);
     rs->nrtv = n > 8 ? 8 : n;
     if (rs->rtv[0] && rs->rtv[0]->res && rs->rtv[0]->res->dim == 3) dump_size_seen(rs->rtv[0]->res->t2.Width, rs->rtv[0]->res->t2.Height);
+    tex_log("drawn into through", rs->rtv[0], 0);
     set_ref(rs->dsv, dsv);
     if (dump_capturing()) {                       // the frame dump: every render-target binding and where it came from
         char line[512], from[64];
@@ -3248,6 +3250,7 @@ static FrameStat g_fs[8];
 static uint64_t g_fs_n, g_fs_prev_present;
 static std::mutex g_fs_lock;
 static uint64_t qpc_now() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (uint64_t)t.QuadPart; }
+#include "gx_hudvideo.inl"
 uint64_t gx_present_array(uint64_t sync, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8) {
 
     static volatile int32_t lg;
@@ -3278,6 +3281,7 @@ uint64_t gx_present_array(uint64_t sync, uint64_t a2, uint64_t a3, uint64_t a4, 
             memcpy(last, now6, sizeof last);
         }
     }
+    hud_video_slot();
     uint64_t t0 = qpc_now();
     present_frame((UINT)sync);
     uint64_t t1 = qpc_now();

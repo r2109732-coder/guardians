@@ -2905,6 +2905,43 @@ static void cb_late_take(const GxResource *r) {
     g_cb_late_res.erase(r);
     g_cb_late_gen++;
 }
+// GUARDIANS_LOG_TEX=<w>x<h> (test): which texture of that size (one of ours, not in title memory) is drawn into and which
+// is read, each change logged (gx.cpp's render-target binding calls it too) - and, one frame in 120, every quad the HUD's
+// shader draws: where it is, its bounds, its first textures.
+static UINT g_tex_log_w, g_tex_log_h;
+static bool tex_log_on() {
+    static int on = -1;
+    if (on < 0) { char t[24] = {}; on = env_get("GUARDIANS_LOG_TEX", t, sizeof t) && sscanf(t, "%ux%u", &g_tex_log_w, &g_tex_log_h) == 2; }
+    return on > 0;
+}
+static void tex_log(const char *what, const GxView *v, uint64_t sh) {
+    if (!tex_log_on() || !v || !v->res || v->res->dim != 3 || v->res->t2.Width != g_tex_log_w || v->res->t2.Height != g_tex_log_h || v->res->addr) return;
+    static std::unordered_map<uint64_t, uint64_t> last;          // (view, shader, use, D3D12 resource) -> the frame it was seen last
+    uint64_t k = (uint64_t)v * 31 ^ sh ^ (uint64_t)(what[0] == 'd') << 60 ^ (uint64_t)(v->res->g ? v->res->g->r : NULL) << 7;
+    auto it = last.find(k);
+    if (it == last.end() || G.frames > it->second + 30)
+        hlog("own: tex log: frame %llu: %s view %p of texture %p (D3D12 %p) shader %016llx%s", (unsigned long long)G.frames, what, (const void *)v, (void *)v->res,
+             v->res->g ? (void *)v->res->g->r : NULL, (unsigned long long)sh, it == last.end() ? "" : " (again)");
+    last[k] = G.frames;
+}
+static void tex_log_quads(const StageState &st) {
+    static uint64_t frame, next;
+    if (!st.shader || st.shader->hash != 0x066bcba54f0f7ba5ull || !st.cb[7] || st.cb[7]->dim != 1 || st.cb_off[7] + 240 > st.cb[7]->bd.ByteWidth) return;
+    if (G.frames != frame) {
+        if (G.frames < next) return;
+        frame = G.frames; next = frame + 120;
+    }
+    const float *f = (const float *)(res_cpu(st.cb[7]) + st.cb_off[7]);
+    std::string t;
+    char b[160];
+    for (UINT i = 0; i < 3; i++) {
+        const GxView *v = st.srv[i];
+        if (!v || !v->res || v->res->dim != 3) { t += " -"; continue; }
+        snprintf(b, sizeof b, " t%u %ux%u fmt %u at %llx", i, v->res->t2.Width, v->res->t2.Height, (unsigned)v->res->t2.Format, (unsigned long long)v->res->addr);
+        t += b;
+    }
+    hlog("own: tex log: frame %llu: HUD quad at %g,%g scale %g,%g bounds %g %g %g %g:%s", (unsigned long long)G.frames, f[12], f[13], f[0], f[5], f[56], f[57], f[58], f[59], t.c_str());
+}
 static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base, GxView **uavs,
                          const uint32_t *ud = NULL, const uint32_t *uav_off = NULL) {
     // constant buffers
@@ -3013,9 +3050,11 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
     prof_end(PB_CBV, pt);
     pt = prof_begin();
     UINT nsrv = st.srv_count < N_SRV ? st.srv_count : N_SRV;
+    const bool texlog = tex_log_on();
     for (UINT i = 0; i < nwrite; i++) {
         D3D12_CPU_DESCRIPTOR_HANDLE dst = heap_cpu(G.gpu_view, G.inc_view, base + N_CBV + i);
         GxView *v = i < nsrv ? st.srv[i] : NULL;
+        if (texlog) { tex_log("read through", v, st.shader ? st.shader->hash : 0); if (!i) tex_log_quads(st); }
         D3D12_CPU_DESCRIPTOR_HANDLE src;
         if (v && v->res && v->res->dim == 1 && !g_htile.empty() && htile_srv(l, v, dst)) continue;   // a depth target's HTILE: all expanded
         if (v && v->res && v->res->dim == 1 && (!v->res->g || !v->res->g->gpu_written) && v->res->bd.ByteWidth <= SNAPSHOT_MAX) {
