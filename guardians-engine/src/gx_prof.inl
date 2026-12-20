@@ -7,11 +7,11 @@
 struct DList;                                     // gx_dlist.inl (the capture passes it on)
 enum ProfBucket {
     PB_DRAW, PB_DISPATCH, PB_RESERVE, PB_WAIT, PB_PSO, PB_CBV, PB_SRV, PB_SAMP, PB_GUAV, PB_VBIB, PB_EMIT, PB_UPLOAD_TEX,
-    PB_SYNC, PB_SNAP, PB_READBACK, PB_PRESENT, PB_UNTILE_PUT, PB_TARGETS, PB_UPLOAD_BUF, PB_UPLOAD_LIN, PB_W_PLAY, PB_W_EXEC, PB_W_PRESENT, PB_RES_CREATE, PB_N
+    PB_SYNC, PB_SNAP, PB_READBACK, PB_PRESENT, PB_UNTILE_PUT, PB_TARGETS, PB_UPLOAD_BUF, PB_UPLOAD_LIN, PB_W_PLAY, PB_W_EXEC, PB_W_PRESENT, PB_RES_CREATE, PB_C_COPY, PB_N
 };
 static const char *const PROF_NAMES[PB_N] = {
     "draw", "dispatch", "reserve", "gpu-wait", "pipeline", "cbv", "srv", "sampler", "gfx-uav", "vb-ib", "emit", "tex-upload",
-    "buffer-sync", "snapshot", "readback", "present", "untile-put", "targets", "buffer-upload", "linear-tex-upload", "worker-play", "worker-execute", "worker-present", "resource-create",
+    "buffer-sync", "snapshot", "readback", "present", "untile-put", "targets", "buffer-upload", "linear-tex-upload", "worker-play", "worker-execute", "worker-present", "resource-create", "copiers",
 };
 static int g_prof_on = -1;
 static uint64_t g_up_bytes[2];                    // whole buffers / linear textures uploaded (bytes)
@@ -44,6 +44,30 @@ static inline bool prof_on() {
     if (__builtin_expect(g_prof_on < 0, 0)) { char v[8]; g_prof_on = env_get("GUARDIANS_PROF", v, sizeof v) && v[0] >= '1' && v[0] <= '9' ? v[0] - '0' : 0; }
     return g_prof_on > 0;
 }
+// GUARDIANS_PROF: the buffers whose pages the render thread hashed most (res_sync_buffer), and how often they had changed.
+// Filled by the render thread, read and emptied by the status thread: the counts are only roughly right.
+struct SyncTop { const void *r; uint64_t pages, changed, calls; uint32_t bytes, bind, gpu; uint64_t addr; };
+static SyncTop g_sync_top[256];
+static inline void sync_top(const void *r, uint64_t pages, uint64_t changed, uint32_t bytes, uint32_t bind, bool gpu, uint64_t addr) {
+    if (!prof_on() || !pages) return;
+    uint32_t i = (uint32_t)((uint64_t)r * 0x9E3779B97F4A7C15ull >> 56);
+    for (int k = 0; k < 8; k++, i = (i + 1) & 255) {
+        SyncTop &t = g_sync_top[i];
+        if (t.r && t.r != r) continue;
+        t.r = r; t.pages += pages; t.changed += changed; t.calls++; t.bytes = bytes; t.bind = bind; t.gpu = gpu; t.addr = addr;
+        return;
+    }
+}
+static void sync_top_log(uint64_t frames) {
+    std::vector<SyncTop> v;
+    uint64_t all = 0;
+    for (SyncTop &t : g_sync_top) { if (t.r) { v.push_back(t); all += t.pages; } t = SyncTop{}; }
+    std::sort(v.begin(), v.end(), [](const SyncTop &a, const SyncTop &b) { return a.pages > b.pages; });
+    hlog("own: prof buffer pages hashed by the render thread: %.0f a frame in %zu buffers", (double)all / frames, v.size());
+    for (size_t i = 0; i < v.size() && i < 8; i++)
+        hlog("own: prof   %p %u B bind %#x%s at %llx: %.1f pages a frame in %.1f looks, %.2f changed", v[i].r, v[i].bytes, v[i].bind, v[i].gpu ? " gpu-written" : "",
+             (unsigned long long)v[i].addr, (double)v[i].pages / frames, (double)v[i].calls / frames, (double)v[i].changed / frames);
+}
 struct ProfScope {
     int b; uint64_t t;
     explicit ProfScope(int b_) : b(b_), t(prof_on() ? __rdtsc() : 0) {}
@@ -53,6 +77,8 @@ struct ProfScope {
 #define PROF_CAT(a, b) PROF_CAT2(a, b)
 #define PROF(b) ProfScope PROF_CAT(prof_scope_, __LINE__)(b)
 static void prof_cb_log(uint64_t frames);
+static uint64_t g_cb_moved[6][15], g_cb_tabs[6];   // gx_render.inl: new constant tables by stage, and the slots that differ from the stage's last
+static uint64_t g_tab_n[2][3];                    // gx_render.inl: descriptor tables used again / made
 // the status thread's line (frames: the frames presented since the last line)
 static void prof_log(uint64_t frames) {
     if (!prof_on()) return;
@@ -80,6 +106,21 @@ static void prof_log(uint64_t frames) {
         hlog("own: prof GPU work recorded per frame: %.0f transition barriers, %.0f UAV barriers, %.0f copies", (g_nbar_tr - lt) / (double)frames,
              (g_nbar_uav - lv) / (double)frames, (g_ncopies - lc) / (double)frames);
         lt = g_nbar_tr; lv = g_nbar_uav; lc = g_ncopies;
+        static uint64_t ltab[2][3];
+        hlog("own: prof tables per frame: constants %.0f as bound, %.0f as made, %.0f new; resources %.0f as bound, %.0f as made, %.0f new",
+             (g_tab_n[0][0] - ltab[0][0]) / (double)frames, (g_tab_n[0][1] - ltab[0][1]) / (double)frames, (g_tab_n[0][2] - ltab[0][2]) / (double)frames,
+             (g_tab_n[1][0] - ltab[1][0]) / (double)frames, (g_tab_n[1][1] - ltab[1][1]) / (double)frames, (g_tab_n[1][2] - ltab[1][2]) / (double)frames);
+        memcpy(ltab, g_tab_n, sizeof ltab);
+        sync_top_log(frames);
+        for (int s = 0; s < 5; s++) {
+            if (!g_cb_tabs[s]) continue;
+            char t[320];
+            int m = 0;
+            for (int i = 0; i < 15; i++) if (g_cb_moved[s][i]) m += snprintf(t + m, sizeof t - m, " cb%d %.0f", i, (double)g_cb_moved[s][i] / frames);
+            hlog("own: prof new constant tables, stage %d: %.0f a frame; slots moved since the stage's last one:%s", s, (double)g_cb_tabs[s] / frames, m ? t : " none");
+            g_cb_tabs[s] = 0;
+            memset(g_cb_moved[s], 0, sizeof g_cb_moved[s]);
+        }
         static uint64_t lcp[6];
         hlog("own: prof copies per frame by origin: page sync %.0f, twins %.0f, constants at odd offsets %.0f, uploads %.0f, depth shadows %.0f",
              (g_ncp[0] - lcp[0]) / (double)frames, (g_ncp[1] - lcp[1]) / (double)frames, (g_ncp[2] - lcp[2]) / (double)frames,

@@ -173,6 +173,10 @@ static void oq_resolve_pending(DList *l) {
 }
 // a submission is about to close the open list: queries still active there are ended in it (a D3D12 query lives in
 // one list); their results count as visible
+static bool oq_counting() {
+    for (const GxQuery *q : OQ.active) if (q->oq_list == G.list_gen && q->oq_active) return true;
+    return false;
+}
 static void oq_list_closing(DList *l) {
     for (GxQuery *q : OQ.active) {
         if (q->oq_list == G.list_gen && q->oq_active) {

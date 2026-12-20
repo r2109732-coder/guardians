@@ -1,6 +1,9 @@
-// gx_dlist_worker.inl - plays the recorded lists (gx_dlist.inl) into D3D12 on a worker thread, in order: each one into a
-// real command list, executed, the frame fence signaled with its value; presents queued behind the frame's lists. The
-// game's thread waits only when the worker is more than one frame behind (dw_present) or for fences, as before.
+// gx_dlist_worker.inl - plays the recorded lists (gx_dlist.inl) into D3D12 on threads of their own. The game's thread cuts
+// its stream into parts of a few hundred draws (gfx_cut; a part sets all its state itself, as a new list does). The
+// playing threads (GUARDIANS_PLAY_THREADS, 3) each take the next part and play it into a real command list; one more
+// thread executes them in the order they were recorded - all parts of a submission in one call, then the frame fence
+// with its value - and presents behind the frame's last one. The game's thread waits only when that thread is more than
+// one frame behind (dw_present) or for fences. With one playing thread, scenes of 10000 draws and more waited for it.
 // GUARDIANS_RECORD_THREAD=0: the lists are played on the game's thread at submission (the old timing, for tests).
 // Included by gx_render.inl after the renderer state (G).
 static void pw_backbuffer_copy(ID3D12GraphicsCommandList *l, ID3D12Resource *src);   // gx.cpp (the presenter)
@@ -8,10 +11,23 @@ static void pw_backbuffer_clear(ID3D12GraphicsCommandList *l, const FLOAT c[4]);
 static void pw_present(UINT sync);
 static bool safe_copy(uint8_t *dst, const uint8_t *src, size_t n);       // gx_render.inl: fault-safe reads of the title's memory
 static uint64_t bytes_hash(const uint8_t *p, size_t n);
+// what can be read of [src, src + n), page by page, zeros for the pages that cannot (one unreadable page used to cost the
+// whole copy); lost: a flag per page of src, or NULL. Returns how many pages were lost.
+static uint64_t copy_pages(uint8_t *d, const uint8_t *src, uint64_t n, uint8_t *lost) {
+    uint64_t bad = 0;
+    for (uint64_t o = 0, i = 0; o < n; i++) {
+        uint64_t e = (((uint64_t)(src + o) | 4095) + 1) - (uint64_t)src, k = (e < n ? e : n) - o;
+        if (!safe_copy(d + o, src + o, (size_t)k)) { memset(d + o, 0, (size_t)k); bad++; if (lost) lost[i] = 1; }
+        o += k;
+    }
+    return bad;
+}
+static const uint64_t HASH_FAULT = 0x5afef001deadbeefull;                // bytes_hash: the memory could not be read
 static volatile int64_t g_dw_late_bytes, g_dw_late_n;                  // GUARDIANS_PROF=2: bytes that changed between the draw and the copy
 static uint64_t g_bb_frame;                       // the game's frame the back-buffer copy being played shows (worker thread)
 
-static void dl_play(const DList *d, ID3D12GraphicsCommandList *l) {
+static void dw_wait_presented(uint64_t n);          // until the n-th present is done
+static void dl_play(const DList *d, ID3D12GraphicsCommandList *l, uint64_t presents) {
     const uint8_t *p = d->b.data(), *end = p + d->n;
     while (p < end) {
         uint16_t op = *(const uint16_t *)p;
@@ -87,50 +103,138 @@ static void dl_play(const DList *d, ID3D12GraphicsCommandList *l) {
         }
         case DO_BBCOPY: {
             const DList::BbCopy *x = (const DList::BbCopy *)a;
+            dw_wait_presented(presents);              // (the swap chain's current buffer changes with each)
             g_bb_frame = x->frame;
             pw_backbuffer_copy(l, x->src);
             break;
         }
-        case DO_BBCLEAR: pw_backbuffer_clear(l, (const FLOAT *)a); break;
+        case DO_BBCLEAR: dw_wait_presented(presents); pw_backbuffer_clear(l, (const FLOAT *)a); break;
         default: break;
         }
     }
 }
 
-// The copier: the title's vertex and index bytes copied into the upload ring on a thread of its own, as the draws are
+// The copiers: the title's vertex and index bytes copied into the upload ring on threads of their own, as the draws are
 // recorded (not when the list is played: the game rewrites some of them early in the next frame - measured 21 MB a
 // frame changed before the worker's copy, none before the frame's end). The frame's present waits until every copy is
-// done, and the worker plays a list only after the copies recorded before its submission.
+// done, and a submission is executed only after the copies recorded before it. GUARDIANS_COPY_THREADS: how many (3).
+// GUARDIANS_PLAY_CORES / GUARDIANS_COPY_CORES=<hex mask> (test): the logical processors these threads may run on
+// GUARDIANS_CORES_TEST=<s>:<play>/<copy>,<play>/<copy>,... (test): from that time on each pair of masks for 4 seconds, twice
+// round, the frame rate with each in the log ("cores test")
+static HANDLE g_eng_t[16];
+static char g_eng_kind[16];
+static volatile int32_t g_eng_n;
+static DWORD WINAPI cores_test_thread(void *) {
+    char v[512] = {};
+    if (!env_get("GUARDIANS_CORES_TEST", v, sizeof v)) return 0;
+    char *p = strchr(v, ':');
+    if (!p) return 0;
+    double at = atof(v);
+    std::vector<std::pair<uint64_t, uint64_t>> m;
+    for (p++; *p;) {
+        char *e;
+        uint64_t a = strtoull(p, &e, 16), b = *e == '/' ? strtoull(e + 1, &e, 16) : a;
+        m.push_back({a, b});
+        p = *e == ',' ? e + 1 : e;
+        if (e == p && *p) break;
+    }
+    while (now_s() < at) Sleep(50);
+    for (size_t k = 0; k < m.size() * 2; k++) {
+        auto &c = m[k % m.size()];
+        for (int i = 0; i < g_eng_n && i < 16; i++) SetThreadAffinityMask(g_eng_t[i], (DWORD_PTR)(g_eng_kind[i] == 'C' ? c.second : c.first));
+        Sleep(500);
+        uint64_t f0 = G.frames;
+        double t0 = now_s();
+        Sleep(3500);
+        double t = now_s() - t0;
+        uint64_t n = G.frames - f0;
+        hlog("own: cores test: play %llx copy %llx: %.1f fps (%.2f ms)", (unsigned long long)c.first, (unsigned long long)c.second, n / t, n ? t * 1000 / n : 0.0);
+    }
+    return 0;
+}
+static void eng_cores(const char *name) {
+    char v[32] = {};
+    uint64_t m = env_get(name, v, sizeof v) ? strtoull(v, NULL, 16) : 0;
+    if (m) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)m);
+    int32_t i = __atomic_fetch_add(&g_eng_n, 1, __ATOMIC_ACQ_REL);
+    if (i < 16) { g_eng_kind[i] = name[10] == 'C' ? 'C' : 'P'; g_eng_t[i] = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId()); }
+    if (!i) { HANDLE h = CreateThread(NULL, 0, cores_test_thread, NULL, 0, NULL); if (h) CloseHandle(h); }
+}
 struct CopyJob { uint8_t *d; const uint8_t *s; uint64_t n, h; };
+// d NULL: not a copy but a look whether n bytes at s (pages of a buffer) still are what the GPU has; h: the PageLook
+struct PageLook { GxResource *r; GpuRes *g; const uint64_t *hash; ID3D12Resource *fix; uint64_t off, sub; };
+// Pages found changed. fix: the buffer, readable at the start of submission sub and not moved in it before the look: the
+// bytes go up in front of that submission (dw_fix), so its draws read them as if the render thread had looked itself.
+// The render thread hears of every one at the frame's end (geo_looked).
+struct PageHit { GxResource *r; GpuRes *g; ID3D12Resource *fix; uint64_t off, sub; const uint8_t *s; uint64_t n; };
+static std::mutex g_late_lock;
+static std::vector<PageHit> g_geo_changed, g_geo_fix;
+static void page_look(const CopyJob &j) {
+    PageLook *k = (PageLook *)j.h;
+    // GUARDIANS_GEO_TEST=<n> (test): one look in n finds every page changed though none is (the fix runs, the picture must not change)
+    static int test = -1;
+    static volatile int32_t count;
+    if (test < 0) { char v[16]; test = env_get("GUARDIANS_GEO_TEST", v, sizeof v) ? atoi(v) : 0; }
+    const bool force = test > 0 && __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED) % test == 0;
+    for (uint64_t o = 0; o < j.n; o += 4096) {
+        uint64_t n = j.n - o < 4096 ? j.n - o : 4096, h = bytes_hash(j.s + o, n);
+        if ((h == k->hash[o / 4096] && !force) || h == HASH_FAULT) continue;
+        std::lock_guard<std::mutex> g(g_late_lock);
+        PageHit x = {k->r, k->g, k->fix, k->off + o, k->sub, j.s + o, n};
+        g_geo_changed.push_back(x);
+        if (x.fix) g_geo_fix.push_back(x);
+    }
+    delete k;
+}
 static struct Copier {
     std::mutex lock;
     std::condition_variable cv, done;
-    std::deque<std::vector<CopyJob> *> q;
+    std::deque<std::pair<uint64_t, std::vector<CopyJob> *>> q;       // (number, batch)
     std::vector<std::vector<CopyJob> *> pool;
+    std::vector<uint64_t> early;                  // batches done while one before them is not
     std::vector<CopyJob> *cur = nullptr;          // the batch the game's thread is filling
     uint64_t pushed = 0;                          // batches handed over (game's thread)
-    volatile uint64_t finished = 0;               // batches done (copier)
+    volatile uint64_t finished = 0;               // every batch up to this number is done
     int on = -1;
 } CP;
 static DWORD WINAPI cp_thread(void *) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    smp_join('C');
+    eng_cores("GUARDIANS_COPY_CORES");
     for (;;) {
-        std::vector<CopyJob> *b;
+        std::pair<uint64_t, std::vector<CopyJob> *> b;
         {
             std::unique_lock<std::mutex> g(CP.lock);
             CP.cv.wait(g, [] { return !CP.q.empty(); });
             b = CP.q.front();
             CP.q.pop_front();
         }
-        for (const CopyJob &j : *b) {
+        uint64_t t0 = prof_begin();
+        for (const CopyJob &j : *b.second) {
+            if (!j.d) { page_look(j); continue; }
             if (j.h && (bytes_hash(j.s, j.n) | 1) != j.h) { __atomic_add_fetch(&g_dw_late_bytes, (int64_t)j.n, __ATOMIC_RELAXED); __atomic_add_fetch(&g_dw_late_n, 1, __ATOMIC_RELAXED); }
-            if (!safe_copy(j.d, j.s, j.n)) memset(j.d, 0, j.n);
+            if (!safe_copy(j.d, j.s, j.n)) {
+                uint64_t bad = copy_pages(j.d, j.s, j.n, NULL);
+                static volatile int32_t lg;
+                if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 12)
+                    hlog("own: a draw's vertices at %llx (%llu B): %llu page(s) could not be read (zeros for this frame)", (unsigned long long)(uintptr_t)j.s,
+                         (unsigned long long)j.n, (unsigned long long)bad);
+            }
         }
-        b->clear();
+        prof_end(PB_C_COPY, t0);
+        b.second->clear();
         {
             std::lock_guard<std::mutex> g(CP.lock);
-            CP.pool.push_back(b);
-            CP.finished = CP.finished + 1;
+            CP.pool.push_back(b.second);
+            if (b.first == CP.finished + 1) {
+                uint64_t f = b.first;
+                for (bool more = true; more;) {
+                    more = false;
+                    for (size_t i = 0; i < CP.early.size(); i++)
+                        if (CP.early[i] == f + 1) { f++; CP.early[i] = CP.early.back(); CP.early.pop_back(); more = true; break; }
+                }
+                CP.finished = f;
+            } else CP.early.push_back(b.first);
         }
         CP.done.notify_all();
     }
@@ -140,11 +244,14 @@ static bool cp_threaded() {
     if (CP.on < 0) {
         char v[8];
         CP.on = env_get("GUARDIANS_COPY_LATER", v, sizeof v) && v[0] == '0' ? 0 : 1;
-        if (CP.on) {
+        int n = env_get("GUARDIANS_COPY_THREADS", v, sizeof v) ? atoi(v) : 3, up = 0;
+        for (int i = 0; CP.on && i < (n < 1 ? 1 : n > 8 ? 8 : n); i++) {
             HANDLE t = CreateThread(NULL, 0, cp_thread, NULL, 0, NULL);
-            if (t) CloseHandle(t); else CP.on = 0;
+            if (t) { CloseHandle(t); up++; }
         }
-        hlog("own: vertex and index copies %s", CP.on ? "made by a thread of their own" : "made at the draw");
+        if (!up) CP.on = 0;
+        if (CP.on) hlog("own: vertex and index copies made by %d threads of their own", up);
+        else hlog("own: vertex and index copies made at the draw");
     }
     return CP.on > 0;
 }
@@ -153,9 +260,8 @@ static uint64_t cp_flush() {
     if (!CP.cur || CP.cur->empty()) return CP.pushed;
     {
         std::lock_guard<std::mutex> g(CP.lock);
-        CP.q.push_back(CP.cur);
+        CP.q.push_back({++CP.pushed, CP.cur});
         CP.cur = nullptr;
-        CP.pushed++;
     }
     CP.cv.notify_one();
     return CP.pushed;
@@ -175,19 +281,28 @@ static void cp_wait(uint64_t upto) {
     std::unique_lock<std::mutex> g(CP.lock);
     CP.done.wait(g, [upto] { return CP.finished >= upto; });
 }
-struct DWork { DList *d; uint64_t fence; bool present; UINT sync; uint64_t copies; };
+struct DWork {
+    DList *d;                                     // a part (NULL: a present)
+    uint64_t fence;                               // its submission's value
+    bool last;                                    // the submission's last part: executed and signaled with it
+    UINT sync;
+    uint64_t copies;                              // (last) the copier's batches recorded before it
+    uint64_t presents;                            // presents queued before it
+    struct DPair *p;                              // what it was played into (NULL while it is not)
+};
+// a command list and its allocator: used again once the GPU is past the submission it was in
+struct DPair { ID3D12CommandAllocator *a; ID3D12GraphicsCommandList *l; uint64_t fence; HRESULT closed; };
 static struct DWorker {
     std::mutex lock;
-    std::condition_variable cv, done;
-    std::deque<DWork> q;
+    std::condition_variable cv, ready, done;      // parts to play / the next in order may be ready / presented, drained
+    std::deque<DWork *> todo, order;              // not taken by a player yet / everything not executed yet
     std::vector<DList *> pool;
-    int mode = -1;                                // 1 worker thread, 0 inline
+    std::vector<DPair *> pairs;
+    int mode = -1;                                // 1 threads, 0 inline
     int presents = 0;                             // queued and not yet presented
-    bool busy = false;                            // playing one
-    ID3D12GraphicsCommandList *list;
-    struct A { ID3D12CommandAllocator *a; uint64_t fence; };
-    std::vector<A> allocs;
-    volatile uint64_t signaled;                   // the last fence value the player signaled
+    uint64_t queued = 0, presented = 0;           // presents, counted
+    bool busy = false;                            // executing or presenting
+    volatile uint64_t signaled;                   // the last fence value signaled
 } DW;
 static DList *dl_get() {
     std::lock_guard<std::mutex> g(DW.lock);
@@ -197,61 +312,157 @@ static DList *dl_get() {
     d->clear();
     return d;
 }
-static void dl_recycle(DList *d) {
-    std::lock_guard<std::mutex> g(DW.lock);
-    DW.pool.push_back(d);
+static void dw_wait_presented(uint64_t n) {
+    std::unique_lock<std::mutex> g(DW.lock);
+    if (DW.mode <= 0) return;
+    DW.done.wait(g, [n] { return DW.presented >= n; });
 }
-// one recorded list into D3D12: played into the real list, executed, the fence signaled with its value
-static void dw_execute(DList *d, uint64_t v) {
+// a command list with its allocator, taken and open (l NULL: could not be made)
+static DPair *dw_pair() {
     uint64_t done = G.fence->GetCompletedValue();
-    DWorker::A *a = NULL;
-    for (DWorker::A &x : DW.allocs) if (x.fence <= done) { a = &x; break; }
-    if (!a) {
-        ID3D12CommandAllocator *ca = NULL;
-        if (FAILED(G.d3d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&ca))) return;
-        DW.allocs.push_back({ca, 0});
-        a = &DW.allocs.back();
+    DPair *p = NULL;
+    {
+        std::lock_guard<std::mutex> g(DW.lock);
+        for (DPair *x : DW.pairs) if (x->fence <= done) { p = x; break; }
+        if (!p) { p = new DPair(); DW.pairs.push_back(p); }
+        p->fence = ~0ull;                         // taken
     }
-    a->a->Reset();
-    if (!DW.list) {
-        if (FAILED(G.d3d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a->a, NULL, __uuidof(ID3D12GraphicsCommandList), (void **)&DW.list))) {
-            DW.list = NULL;
-            return;
-        }
-    } else DW.list->Reset(a->a, NULL);
+    p->closed = E_FAIL;
+    if (!p->a && FAILED(G.d3d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&p->a))) { p->a = NULL; return p; }
+    if (!p->l) {
+        if (FAILED(G.d3d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, p->a, NULL, __uuidof(ID3D12GraphicsCommandList), (void **)&p->l))) { p->l = NULL; return p; }
+    } else { p->a->Reset(); p->l->Reset(p->a, NULL); }
+    return p;
+}
+// a part into D3D12: a command list of its own, played and closed
+static DPair *dw_play(DWork *w) {
+    DPair *p = dw_pair();
+    if (!p->l) return p;
     uint64_t t0 = prof_begin();
-    dl_play(d, DW.list);
+    dl_play(w->d, p->l, w->presents);
+    p->closed = p->l->Close();
     prof_end(PB_W_PLAY, t0);
-    t0 = prof_begin();
-    HRESULT closed = DW.list->Close();
-    if (FAILED(closed)) {                         // (a call D3D12 refused while recording: the list does nothing)
+    if (FAILED(p->closed)) {                      // (a call D3D12 refused while recording: the list does nothing)
         static volatile int32_t n;
-        if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 8) hlog("own: a command list did not close: hr=0x%08lx (submission %llu)", (unsigned long)closed, (unsigned long long)v);
+        if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 8)
+            hlog("own: a command list did not close: hr=0x%08lx (submission %llu)", (unsigned long)p->closed, (unsigned long long)w->fence);
     }
-    ID3D12CommandList *ls[] = {DW.list};
-    G.q->ExecuteCommandLists(1, ls);
-    prof_end(PB_W_EXEC, t0);
+    return p;
+}
+// the pages the copiers found changed for submission v: a command list that puts them into their buffers, or NULL
+static ID3D12CommandList *dw_fix(uint64_t v) {
+    std::vector<PageHit> mine;
+    {
+        std::lock_guard<std::mutex> g(g_late_lock);
+        for (size_t i = 0; i < g_geo_fix.size();) {
+            if (g_geo_fix[i].sub <= v) { if (g_geo_fix[i].sub == v) mine.push_back(g_geo_fix[i]); g_geo_fix[i] = g_geo_fix.back(); g_geo_fix.pop_back(); }
+            else i++;
+        }
+    }
+    static std::vector<std::pair<uint64_t, ID3D12Resource *>> used;   // upload buffers of earlier fixes
+    if (!used.empty()) {
+        uint64_t done = G.fence->GetCompletedValue();
+        for (size_t i = 0; i < used.size();) if (used[i].first <= done) { used[i].second->Release(); used[i] = used.back(); used.pop_back(); } else i++;
+    }
+    if (mine.empty()) return NULL;
+    D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = mine.size() * 4096; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1;
+    d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource *up = NULL;
+    uint8_t *m = NULL;
+    D3D12_RANGE none = {0, 0};
+    if (FAILED(G.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, __uuidof(ID3D12Resource), (void **)&up))) return NULL;
+    if (FAILED(up->Map(0, &none, (void **)&m)) || !m) { up->Release(); return NULL; }
+    used.push_back({v, up});
+    DPair *p = dw_pair();
+    if (!p->l) return NULL;
+    p->fence = v;
+    std::sort(mine.begin(), mine.end(), [](const PageHit &a, const PageHit &b) { return a.fix != b.fix ? a.fix < b.fix : a.off < b.off; });
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    for (size_t i = 0; i < mine.size(); i++) {
+        const PageHit &x = mine[i];
+        if (!i || mine[i - 1].fix != x.fix) {
+            b.Transition.pResource = x.fix; b.Transition.StateBefore = D3D12_RESOURCE_STATE_GENERIC_READ; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            p->l->ResourceBarrier(1, &b);
+        }
+        if (safe_copy(m + i * 4096, x.s, x.n)) p->l->CopyBufferRegion(x.fix, x.off, up, i * 4096, x.n);
+        if (i + 1 == mine.size() || mine[i + 1].fix != x.fix) {
+            b.Transition.pResource = x.fix; b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; b.Transition.StateAfter = D3D12_RESOURCE_STATE_GENERIC_READ;
+            p->l->ResourceBarrier(1, &b);
+        }
+    }
+    static int lg;
+    if (lg++ < 12) hlog("own: still buffers changed: %zu pages of submission %llu put in front of it", mine.size(), (unsigned long long)v);
+    return SUCCEEDED(p->l->Close()) ? p->l : NULL;
+}
+// the parts of one submission, in order, executed; the fence signaled with its value
+static void dw_execute(std::vector<DWork *> &parts) {
+    static std::vector<ID3D12CommandList *> ls;
+    ls.clear();
+    if (ID3D12CommandList *fx = dw_fix(parts.back()->fence)) ls.push_back(fx);
+    for (DWork *w : parts) if (SUCCEEDED(w->p->closed)) ls.push_back(w->p->l);
+    uint64_t v = parts.back()->fence, t0 = prof_begin();
+    if (!ls.empty()) G.q->ExecuteCommandLists((UINT)ls.size(), ls.data());
     G.q->Signal(G.fence, v);
-    a->fence = v;
+    prof_end(PB_W_EXEC, t0);
+    std::lock_guard<std::mutex> g(DW.lock);
+    for (DWork *w : parts) { w->p->fence = v; DW.pool.push_back(w->d); delete w; }
+    parts.clear();
     DW.signaled = v;
+}
+static DWORD WINAPI dw_play_thread(void *) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    smp_join('P');
+    eng_cores("GUARDIANS_PLAY_CORES");
+    for (;;) {
+        DWork *w;
+        {
+            std::unique_lock<std::mutex> g(DW.lock);
+            DW.cv.wait(g, [] { return !DW.todo.empty(); });
+            w = DW.todo.front();
+            DW.todo.pop_front();
+        }
+        DPair *p = dw_play(w);
+        {
+            std::lock_guard<std::mutex> g(DW.lock);
+            w->p = p;
+        }
+        DW.ready.notify_one();
+    }
+    return 0;
 }
 static DWORD WINAPI dw_thread(void *) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    smp_join('S');
+    std::vector<DWork *> parts;
     for (;;) {
-        DWork w;
+        DWork *w;
         {
             std::unique_lock<std::mutex> g(DW.lock);
-            DW.cv.wait(g, [] { return !DW.q.empty(); });
-            w = DW.q.front();
-            DW.q.pop_front();
+            DW.ready.wait(g, [] { return !DW.order.empty() && (!DW.order.front()->d || DW.order.front()->p); });
+            w = DW.order.front();
+            DW.order.pop_front();
             DW.busy = true;
         }
-        if (w.d) { cp_wait(w.copies); dw_execute(w.d, w.fence); dl_recycle(w.d); }
-        if (w.present) { uint64_t t0 = prof_begin(); pw_present(w.sync); prof_end(PB_W_PRESENT, t0); }
+        bool present = !w->d;
+        if (present) {
+            uint64_t t0 = prof_begin();
+            pw_present(w->sync);
+            prof_end(PB_W_PRESENT, t0);
+            delete w;
+        } else {
+            bool last = w->last;
+            uint64_t copies = w->copies;
+            parts.push_back(w);
+            if (last) { cp_wait(copies); dw_execute(parts); }
+        }
         {
             std::lock_guard<std::mutex> g(DW.lock);
-            if (w.present) DW.presents--;
-            DW.busy = false;
+            if (present) { DW.presents--; DW.presented++; }
+            DW.busy = !parts.empty();
         }
         DW.done.notify_all();
     }
@@ -261,21 +472,40 @@ static bool dw_threaded() {
     if (DW.mode < 0) {
         char v[8];
         DW.mode = env_get("GUARDIANS_RECORD_THREAD", v, sizeof v) && v[0] == '0' ? 0 : 1;
+        int n = env_get("GUARDIANS_PLAY_THREADS", v, sizeof v) ? atoi(v) : 3, up = 0;
         if (DW.mode) {
             HANDLE t = CreateThread(NULL, 0, dw_thread, NULL, 0, NULL);
-            if (t) CloseHandle(t); else DW.mode = 0;
+            if (t) {
+                CloseHandle(t);
+                for (int i = 0; i < (n < 1 ? 1 : n > 8 ? 8 : n); i++) {
+                    HANDLE h = CreateThread(NULL, 0, dw_play_thread, NULL, 0, NULL);
+                    if (h) { CloseHandle(h); up++; }
+                }
+            }
+            if (!up) DW.mode = 0;
         }
-        hlog("own: command lists %s", DW.mode ? "played into D3D12 on a thread of their own" : "played into D3D12 on the game's thread");
+        if (DW.mode) hlog("own: command lists played into D3D12 by %d threads of their own", up);
+        else hlog("own: command lists played into D3D12 on the game's thread");
     }
     return DW.mode > 0;
 }
-// a closed list with its fence value: to the player
-static void dw_push(DList *d, uint64_t v) {
-    uint64_t copies = cp_flush();                 // the copies recorded into it: done before it is played
-    if (!dw_threaded()) { cp_wait(copies); dw_execute(d, v); dl_recycle(d); return; }
+// a part of a submission (value v) to the players; last: the submission ends with it
+static void dw_push(DList *d, uint64_t v, bool last) {
+    uint64_t copies = cp_flush();                 // the copies recorded into it: done before it is executed
+    DWork *w = new DWork{d, v, last, 0, copies, 0, NULL};
+    if (!dw_threaded()) {
+        static std::vector<DWork *> parts;
+        if (last) cp_wait(copies);
+        w->p = dw_play(w);
+        parts.push_back(w);
+        if (last) dw_execute(parts);
+        return;
+    }
     {
         std::lock_guard<std::mutex> g(DW.lock);
-        DW.q.push_back({d, v, false, 0, copies});
+        w->presents = DW.queued;
+        DW.todo.push_back(w);
+        DW.order.push_back(w);
     }
     DW.cv.notify_one();
 }
@@ -283,15 +513,17 @@ static void dw_push(DList *d, uint64_t v) {
 static void dw_present(UINT sync) {
     cp_wait(cp_flush());                          // the frame's copies all made before the game writes the next frame's bytes
     if (!dw_threaded()) { pw_present(sync); return; }
+    DWork *w = new DWork{NULL, 0, false, sync, 0, 0, NULL};
     std::unique_lock<std::mutex> g(DW.lock);
     DW.presents++;
-    DW.q.push_back({NULL, 0, true, sync, 0});
-    DW.cv.notify_one();
+    DW.queued++;
+    DW.order.push_back(w);
+    DW.ready.notify_one();
     DW.done.wait(g, [] { return DW.presents <= 1; });
 }
-// until the worker has played and presented everything queued (a swap-chain resize)
+// until everything queued is played, executed and presented (a swap-chain resize)
 static void dw_drain() {
     if (DW.mode <= 0) return;
     std::unique_lock<std::mutex> g(DW.lock);
-    DW.done.wait(g, [] { return DW.q.empty() && !DW.busy; });
+    DW.done.wait(g, [] { return DW.order.empty() && !DW.busy; });
 }

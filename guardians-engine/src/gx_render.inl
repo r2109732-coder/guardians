@@ -18,7 +18,7 @@
 #include "gx_dlist.inl"
 #include <immintrin.h>
 static inline uint64_t prof_begin() { return prof_on() ? __rdtsc() : 0; }
-static inline void prof_end(int b, uint64_t t) { if (t) { g_prof_t[b] += __rdtsc() - t; g_prof_n[b]++; } }
+static inline void prof_end(int b, uint64_t t) { if (t) { __atomic_add_fetch(&g_prof_t[b], __rdtsc() - t, __ATOMIC_RELAXED); __atomic_add_fetch(&g_prof_n[b], 1, __ATOMIC_RELAXED); } }   // (several threads)
 static DXGI_FORMAT fmt_typeless(UINT f) {
     struct R { UINT lo, hi, tl; };
     static const R map[] = {{1, 4, 1}, {5, 8, 5}, {9, 14, 9}, {15, 18, 15}, {19, 22, 19}, {23, 25, 23}, {27, 32, 27},
@@ -58,6 +58,24 @@ struct GpuRes {
     uint64_t bytes = 0;                        // buffers
     UINT subs = 1;
     bool buffer = false, dirty = true, gpu_written = false, tiled_warned = false;
+    // a buffer placed in a heap over the title's own memory (title_heap): the CPU and the GPU use the same bytes, as on
+    // the console, so nothing is uploaded or synced
+    bool shared = false;
+    // A buffer the game placed in one of its 1 MiB rings and only reads on the GPU (ring_read): copied out of the ring by
+    // the GPU, once per command list that reads it (ring_gen), ring_have bytes of it
+    bool in_ring = false;
+    uint32_t ring_gen = 0;
+    uint64_t ring_have = 0;
+    // the pages res_sync_buffer has already looked at this frame (one range; a use inside it has nothing to look at):
+    // the GPU-written buffers are bound whole, thousands of pages, and walking them at every use was 15% of the frame
+    uint32_t chk_frame = 0;
+    uint64_t changed_at = 0;                   // the frame its CPU bytes were last found changed, or it went up whole (geo_late)
+    uint32_t moved_gen = 0;                    // the command list its state last changed in
+    int32_t cpu_len_faults = 0;
+    size_t chk_lo = 0, chk_hi = 0;
+    uint64_t sync_tag = 0, sync_need = 0;      // srv_bind: the list and epoch it was last looked at whole, and for how many bytes
+    struct UntileJob *ujob = nullptr;          // being untiled by the workers (gx_untile.inl)
+    uint64_t alias_epoch = 0;                  // alias_sync: the newest write over its memory that its contents have
     // Depth buffers that a draw samples while it writes them (Halo's colour pass reads the depth it depth-tests
     // against; the Xbox allows it, D3D12 does not): the shaders read this copy, taken again after the depth changed
     // (a clear, a copy, a draw that writes it without sampling it).
@@ -65,7 +83,6 @@ struct GpuRes {
     D3D12_RESOURCE_STATES shadow_state = D3D12_RESOURCE_STATE_COMMON;
     uint64_t depth_epoch = 1, shadow_epoch = 0;
     uint64_t retry_at = 0;                     // tiled textures with mips not streamed in yet: the frame to look again
-    struct UntileJob *ujob = nullptr;          // being untiled by the workers (gx_untile.inl)
     std::vector<uint8_t> sub_up;               // tiled textures: subresources on the GPU for contents version sub_up_version
     std::vector<uint64_t> mip_hash;            // GUARDIANS_TEX_AUDIT: per mip, the hash of the tiled bytes that went up (0: none)
     uint32_t sub_up_version = 0;
@@ -80,11 +97,6 @@ struct GpuRes {
     ID3D12Resource *twin = nullptr;
     D3D12_RESOURCE_STATES twin_state = D3D12_RESOURCE_STATE_COMMON;
     ID3D12Heap *own_heap = nullptr;            // a shared draw-argument buffer: the heap over its memory (own_shared_buffer)
-    // A buffer the game placed in one of its 1 MiB rings and only reads on the GPU (ring_read): copied out of the ring by
-    // the GPU, once per command list that reads it (ring_gen), ring_have bytes of it
-    bool in_ring = false;
-    uint32_t ring_gen = 0;
-    uint64_t ring_have = 0;
     uint64_t pool_key = 0;                     // its D3D12 resource's description (0: not from / for the pool)
     // Constants the GPU wrote, bound at 4-byte offsets (shift_cbv): 64 copies of the buffer, each 4 bytes further on,
     // so every offset has one where it falls on a 256-byte boundary; made again after the GPU writes it (wepoch)
@@ -104,7 +116,6 @@ struct GpuRes {
     // e.g. the shadow maps) share one D3D12 resource: what one writes the other reads.
     int refs = 1;
     uint64_t alias_addr = 0;
-    uint64_t alias_epoch = 0;                  // alias_sync: the newest write over its memory that its contents have
     // Large buffers the CPU rewrites in place (the title writes title memory directly, no Map): a hash of their bytes
     // at upload; checked at most once a frame when the buffer is used (every 30th frame once it has stayed the same
     // 30 checks), uploaded again when it changed. Stale skinning / light data drew inf / NaN pixels (the Pelican).
@@ -120,19 +131,12 @@ struct GpuRes {
     // never uploaded again: the UI's projection, copied from it, read 0 and the logo / menu were not drawn.)
     std::vector<uint64_t> page_hash;
     std::vector<uint32_t> page_frame;
-    // the pages res_sync_buffer has already looked at this frame (one range; a use inside it has nothing to look at):
-    // the GPU-written buffers are bound whole, thousands of pages, and walking them at every use was 15% of the frame
-    uint32_t chk_frame = 0;
-    size_t chk_lo = 0, chk_hi = 0;
-    int32_t cpu_len_faults = 0;
-    // a buffer placed in a heap over the title's own memory (title_heap): the CPU and the GPU use the same bytes, as on
-    // the console, so nothing is uploaded or synced
-    bool shared = false;
     // diagnostic (GUARDIANS_LATE=1): the hash of a CPU-written buffer's bytes when a dispatch took them, checked at the
     // buffer's next Map: a difference = the CPU wrote it after the dispatch was issued (the GPU would see it later)
     uint64_t late_hash = 0;
 };
 static std::unordered_map<uint64_t, GpuRes *> g_alias;
+static uint32_t g_alias_gen = 1;                  // bumped when g_alias changes (alias_depth_srv keeps its "no" until then)
 struct Gfx {
     ID3D12Device *d3d;
     ID3D12CommandQueue *q;
@@ -146,7 +150,7 @@ struct Gfx {
     DList *list;                               // the open list (recorded here, played into D3D12 by gx_dlist_worker.inl)
     ID3D12CommandAllocator *cur;
     bool open;
-    uint32_t draws_in_list;
+    uint32_t draws_in_list, draws_in_part;
     // descriptor heaps
     ID3D12DescriptorHeap *cpu_view, *cpu_rtv, *cpu_dsv, *cpu_samp, *gpu_view, *gpu_samp;
     UINT inc_view, inc_rtv, inc_dsv, inc_samp;
@@ -163,7 +167,11 @@ struct Gfx {
     uint8_t *ring_cpu;
     D3D12_GPU_VIRTUAL_ADDRESS ring_gpu;
     uint64_t ring_cap, ring_head, ring_tail;
-    std::vector<std::pair<uint64_t, uint64_t>> ring_marks;   // (fence, head at submit)
+    // Where each submission's part of the ring ends. What one list of a frame copied, the frame's later lists read too
+    // (g_snap_frame): the frame's parts are free only once its last submission is done.
+    struct RingMark { uint64_t fence, head, frame; };
+    std::vector<RingMark> ring_marks;
+    bool ring_force;                              // the ring is full: this frame's parts are freed too (their copies forgotten)
     // root signatures, pipelines
     ID3D12RootSignature *rs_gfx, *rs_cs;
     std::unordered_map<uint64_t, ID3D12PipelineState *> psos;
@@ -183,7 +191,22 @@ struct Gfx {
     bool tier3;                                   // resource binding tier 3: descriptors a shader never reads may stay unwritten
 };
 static Gfx G;
+// Moved on by everything that can change what a descriptor table already made stands for, or what must happen before the
+// GPU reads through it: a resource leaving a state, contents marked changed, a min LOD, a GPU side made (stage_tables_gfx)
+static volatile uint32_t g_tab_epoch = 1;
+static inline void tab_moved() { __atomic_add_fetch(&g_tab_epoch, 1, __ATOMIC_RELAXED); }
+// ... by the render thread itself (under G.lock), counted: making a table moves the epoch too (barriers, uploads), and a move
+// by another thread in the meantime (memory marked changed) must not be taken for one of those (TabWatch)
+static uint32_t g_tab_own;
+static inline void tab_moved_here() { g_tab_own++; tab_moved(); }
+struct TabWatch {
+    uint32_t epoch = g_tab_epoch, own = g_tab_own;
+    bool quiet() const { return g_tab_epoch - epoch == g_tab_own - own; }   // only our own moves since
+    bool still() const { return g_tab_epoch == epoch; }                      // none at all
+};
+static void smp_join(char name);                   // gx_sample.inl
 #include "gx_dlist_worker.inl"
+#include "gx_sample.inl"
 static void pc_start();                           // gx_psocache.inl
 static void note_first_gpu_write(GxResource *r, const char *how);   // (diagnostic, by rd_draw)
 // Vertex and index bytes from the title's memory copied into the ring by the copier thread (gx_dlist_worker.inl), done
@@ -285,12 +308,17 @@ static void dump_so_end(DList *l);
 static const uint64_t SNAPSHOT_MAX = 256 << 10;
 static const UINT N_CBV = 15, N_SRV = 128, N_SAMP = 16, N_UAV = 8;   // D3D11 binding: per stage
 
-static D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu(ID3D12DescriptorHeap *h, UINT inc, uint32_t i) {
+// the heaps' start addresses, kept (gfx_init): asking the heap for every descriptor was 5% of the render thread
+struct HeapBase { ID3D12DescriptorHeap *h; SIZE_T cpu; UINT64 gpu; };
+static HeapBase g_hb[6];                          // the shader-visible view heap first: nearly every call
+static inline D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu(ID3D12DescriptorHeap *h, UINT inc, uint32_t i) {
+    for (const HeapBase &b : g_hb) if (b.h == h && b.cpu) return D3D12_CPU_DESCRIPTOR_HANDLE{b.cpu + (SIZE_T)i * inc};
     D3D12_CPU_DESCRIPTOR_HANDLE c = h->GetCPUDescriptorHandleForHeapStart();
     c.ptr += (SIZE_T)i * inc;
     return c;
 }
-static D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu(ID3D12DescriptorHeap *h, UINT inc, uint32_t i) {
+static inline D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu(ID3D12DescriptorHeap *h, UINT inc, uint32_t i) {
+    for (const HeapBase &b : g_hb) if (b.h == h && b.gpu) return D3D12_GPU_DESCRIPTOR_HANDLE{b.gpu + (UINT64)i * inc};
     D3D12_GPU_DESCRIPTOR_HANDLE g = h->GetGPUDescriptorHandleForHeapStart();
     g.ptr += (UINT64)i * inc;
     return g;
@@ -318,6 +346,7 @@ static struct EmitCache {
     float bf[4];
     UINT sref;
     D3D12_PRIMITIVE_TOPOLOGY topo;
+    UINT64 tab[16];                               // the graphics root tables set
 } EC;
 // GPU time (GUARDIANS_PROF): a timestamp at each command list's start and end; the sum over the lists the GPU has
 // finished is its busy time (the lists run one after another on the one queue)
@@ -367,8 +396,8 @@ static void gt_retire(uint64_t done) {
 static void gfx_retire() {
     G.completed = G.fence->GetCompletedValue();
     gt_retire(G.completed);
-    while (!G.ring_marks.empty() && G.ring_marks.front().first <= G.completed) {
-        G.ring_tail = G.ring_marks.front().second;
+    while (!G.ring_marks.empty() && G.ring_marks.front().fence <= G.completed && (G.ring_marks.front().frame != G.frames || G.ring_force)) {
+        G.ring_tail = G.ring_marks.front().head;
         G.ring_marks.erase(G.ring_marks.begin());
     }
     while (!G.gv_marks.empty() && G.gv_marks.front().first <= G.completed) {
@@ -399,7 +428,7 @@ static DList *gfx_list() {
     gfx_retire();
     G.list = dl_get();
     G.open = true;
-    G.draws_in_list = 0;
+    G.draws_in_list = G.draws_in_part = 0;
     G.list_gen++;
     EC.valid = false;
     ID3D12DescriptorHeap *heaps[] = {G.gpu_view, G.gpu_samp};
@@ -408,11 +437,25 @@ static DList *gfx_list() {
     return G.list;
 }
 static bool g_in_draw, g_draw_broken;
+static bool oq_counting();                        // gx_query.inl: a D3D12 query is open in the list
+// The open list's calls so far go to the players while the rest of it is still being recorded (between draws only; D3D12
+// wants a query begun and ended in one list). The next part starts as a new list does: nothing set.
+static const uint32_t PART_DRAWS = 400;
+static void gfx_cut() {
+    if (!G.open || g_in_draw || !dw_threaded() || oq_counting()) return;
+    dw_push(G.list, G.submitted + 1, false);
+    G.list = dl_get();
+    G.draws_in_part = 0;
+    EC.valid = false;
+    ID3D12DescriptorHeap *heaps[] = {G.gpu_view, G.gpu_samp};
+    G.list->SetDescriptorHeaps(2, heaps);
+}
 // (resource, offset, size, version) -> ring offset, for one command list: an open-addressing table emptied by bumping
 // its generation (a std::unordered_map allocated a node for every snapshot, thousands a frame)
 struct SnapCache {
-    static const uint32_t N = 1 << 16;
-    struct E { uint64_t key, off; uint32_t gen; };
+    const uint32_t N;                             // (a frame of 27000 draws has more than 16000 vertex and index windows)
+    explicit SnapCache(uint32_t n) : N(n) {}
+    struct E { uint64_t key; uint32_t off, gen; };     // (the ring is smaller than 4 GiB)
     E *e = nullptr;
     uint32_t gen = 1, used = 0;
     void clear() { gen++; used = 0; if (!gen) { if (e) memset(e, 0, sizeof(E) * N); gen = 1; } }
@@ -428,10 +471,22 @@ struct SnapCache {
         if (!e) e = (E *)calloc(N, sizeof(E));
         if (!e || used > N / 2) return;           // full enough: later copies are not reused (still correct)
         for (uint32_t i = (uint32_t)(key ^ (key >> 29)) & (N - 1), k = 0; k < 64; i = (i + 1) & (N - 1), k++)
-            if (e[i].gen != gen || e[i].key == key) { e[i] = E{key, off, gen}; used++; return; }
+            if (e[i].gen != gen || e[i].key == key) { e[i] = E{key, (uint32_t)off, gen}; used++; return; }
     }
 };
-static SnapCache g_snap_cache;
+static SnapCache g_snap_cache(1 << 15);
+static SnapCache g_snap_frame(1 << 17);                    // the same for the whole frame: the title's vertex and index data
+static void gfx_wait(uint64_t v);
+// the ring (or the view ring) is full: until the oldest submission is done, its part free again
+static void ring_wait_oldest() {
+    if (G.ring_marks.empty()) return;
+    if (G.ring_marks.front().frame == G.frames) {  // this frame's: what its lists copied so far is not used again
+        g_snap_frame.clear();
+        G.ring_force = true;
+    }
+    gfx_wait(G.ring_marks.front().fence);
+    G.ring_force = false;
+}
 static void oq_list_closing(DList *l);            // gx_query.inl
 static void cb_late_flush();                     // (stage_tables: constants copied when the list closes)
 static uint64_t gfx_submit() {
@@ -442,9 +497,10 @@ static uint64_t gfx_submit() {
     cb_late_flush();                              // the constant windows bound in this list, as they are now
     gt_end(G.list, G.submitted + 1);
     uint64_t v = ++G.submitted;
-    dw_push(G.list, v);                           // played into D3D12, executed, the fence signaled with v
+    dw_push(G.list, v, true);                     // played into D3D12, executed, the fence signaled with v
     G.list = NULL;
-    G.ring_marks.push_back({v, G.ring_head});
+    for (Gfx::RingMark &m : G.ring_marks) if (m.frame == G.frames) m.fence = v;   // (it may read what those copied)
+    G.ring_marks.push_back({v, G.ring_head, G.frames});
     G.gv_marks.push_back({v, G.gv_head});
     G.open = false;
     return v;
@@ -477,10 +533,12 @@ static uint64_t ring_alloc(uint64_t size, uint64_t align) {
         }
         // full: submit what is open and wait for the oldest submission
         gfx_submit();
-        if (!G.ring_marks.empty()) gfx_wait(G.ring_marks.front().first);
+        ring_wait_oldest();
     }
     gfx_submit();
     gfx_wait(G.submitted);
+    g_snap_frame.clear();
+    G.ring_marks.clear();
     G.ring_tail = G.ring_head = 0;
     G.ring_head = size;
     return 0;
@@ -517,7 +575,7 @@ static void gfx_reserve() {
     const uint32_t VIEW_NEED = 6 * (N_CBV + N_SRV + N_UAV), SAMP_NEED = 6 * N_SAMP;
     for (int i = 0; i < 4 && ring_free() < RING_NEED; i++) {
         gfx_submit();
-        if (!G.ring_marks.empty()) gfx_wait(G.ring_marks.front().first);
+        ring_wait_oldest();
     }
     gv_make_room(VIEW_NEED);
     if (G.gs_next + SAMP_NEED > G.gs_cap) {
@@ -623,6 +681,11 @@ static bool gfx_init(GxDevice *d) {
     G.inc_samp = G.d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     G.gv_cap = GV_FIXED - 256;                  // the ring (a table's 143-entry range stays inside the heap); then the fixed tables
     G.gs_cap = 2048;
+    {
+        ID3D12DescriptorHeap *hs[6] = {G.gpu_view, G.cpu_view, G.gpu_samp, G.cpu_rtv, G.cpu_dsv, G.cpu_samp};
+        for (int i = 0; i < 6; i++)
+            g_hb[i] = HeapBase{hs[i], hs[i]->GetCPUDescriptorHandleForHeapStart().ptr, i == 0 || i == 2 ? hs[i]->GetGPUDescriptorHandleForHeapStart().ptr : 0};
+    }
     // upload ring
     // System memory (the upload heap). GUARDIANS_RING_VRAM=1 (test): video memory where the GPU has an upload heap there
     // (D3D12_HEAP_TYPE_GPU_UPLOAD, Resizable BAR; the CPU writes it through the BAR). Measured at 1080p 2026-11-24: GPU
@@ -700,6 +763,7 @@ static void res_barrier(DList *l, GpuRes *g, D3D12_RESOURCE_STATES want) {
         }
     }
     if (g->state == want) {
+        if (want & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_STREAM_OUT)) tab_moved_here();
         if (want == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
             D3D12_RESOURCE_BARRIER b = {};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -720,6 +784,7 @@ static void res_barrier(DList *l, GpuRes *g, D3D12_RESOURCE_STATES want) {
         if (g->buffer) want = D3D12_RESOURCE_STATE_GENERIC_READ;
         else if (cur_read) want = (D3D12_RESOURCE_STATES)(g->state | want);
     }
+    tab_moved_here();
     D3D12_RESOURCE_BARRIER b = {};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = g->r;
@@ -729,6 +794,7 @@ static void res_barrier(DList *l, GpuRes *g, D3D12_RESOURCE_STATES want) {
     l->ResourceBarrier(1, &b);
     gp_bar(l, g->r, g->state, want);
     g->state = want;
+    g->moved_gen = G.list_gen;
     g_gp_barriers++;
 }
 static UINT res_mips(const GxResource *r) {
@@ -1042,6 +1108,7 @@ static void watch_write(const GxResource *r, const char *how, uint64_t sh1, uint
 static void untile_forget(GpuRes *g);           // (gx_untile.inl)
 static GpuRes *res_gpu(GxResource *r) {
     if (r->g && r->g->r) return r->g;
+    tab_moved_here();
     if (!r->g) r->g = new GpuRes();
     GpuRes *g = r->g;
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
@@ -1111,6 +1178,7 @@ static GpuRes *res_gpu(GxResource *r) {
                 if (SUCCEEDED(G.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &nd, ninit, npcv, __uuidof(ID3D12Resource), (void **)&nr))) {
                     gfx_bury(o->r);
                     o->r = nr;
+                    g_alias_gen++;
                     o->pool_key = 0;                  // (another description than its pool key: not pooled)
                     o->state = ninit;
                     if (o->shadow) { gfx_bury(o->shadow); o->shadow = NULL; }
@@ -1166,7 +1234,7 @@ static GpuRes *res_gpu(GxResource *r) {
         g->state = pstate;
         g->fmt = d.Format;
         g->pool_key = pkey;
-        if (r->dim >= 2 && r->addr && !g_alias.count(r->addr)) { g_alias[r->addr] = g; g->alias_addr = r->addr; }
+        if (r->dim >= 2 && r->addr && !g_alias.count(r->addr)) { g_alias[r->addr] = g; g->alias_addr = r->addr; g_alias_gen++; }
         return g;
     }
     uint64_t pt_rc = prof_begin();
@@ -1175,7 +1243,7 @@ static GpuRes *res_gpu(GxResource *r) {
         g->state = init;
         g->fmt = d.Format;
         g->pool_key = pkey;
-        if (r->dim >= 2 && r->addr && !g_alias.count(r->addr)) { g_alias[r->addr] = g; g->alias_addr = r->addr; }
+        if (r->dim >= 2 && r->addr && !g_alias.count(r->addr)) { g_alias[r->addr] = g; g->alias_addr = r->addr; g_alias_gen++; }
         return g;
     }
     HRESULT hr = G.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, init, pcv, __uuidof(ID3D12Resource), (void **)&g->r);
@@ -1193,7 +1261,7 @@ static GpuRes *res_gpu(GxResource *r) {
     }
     g->state = init;
     g->fmt = d.Format;
-    if (r->dim >= 2 && r->addr && !g_alias.count(r->addr)) { g_alias[r->addr] = g; g->alias_addr = r->addr; }
+    if (r->dim >= 2 && r->addr && !g_alias.count(r->addr)) { g_alias[r->addr] = g; g->alias_addr = r->addr; g_alias_gen++; }
     if (g_dred_marks) {                           // names for DRED / PIX (GUARDIANS_DRED_MARKS=1)
         wchar_t nm[96];
         swprintf(nm, 96, L"res %p @%llx dim %u fmt %u %llux%u", (void *)r, (unsigned long long)r->addr, r->dim, (unsigned)d.Format,
@@ -1213,8 +1281,8 @@ static uint64_t bytes_hash_avx2(const uint8_t *p, size_t n);
 // still uses, or a buffer runs past its allocation (on the console the GPU reads there without faulting). The two
 // functions that read it for us - bytes_hash and safe_copy - return HASH_FAULT / false when that happens: an
 // exception handler unwinds them back into their caller.
-static const uint64_t HASH_FAULT = 0x5afef001deadbeefull;
 static bool safe_copy(uint8_t *dst, const uint8_t *src, size_t n);
+static bool late_check_on();
 // readable(p, n): one byte of each page read, a fault caught the same way. It used to ask VirtualQuery, which answers
 // with the size of the whole region and walks its page tables to find it: the title's memory is one region of several
 // GB, and one call took 10-25 ms per GB left in it, under a lock the other threads' page faults wait for (one whole-
@@ -1253,7 +1321,10 @@ static LONG CALLBACK title_read_fault(EXCEPTION_POINTERS *e) {
 static BOOL CALLBACK title_read_guard_once(PINIT_ONCE, PVOID, PVOID *) { AddVectoredExceptionHandler(1, title_read_fault); return TRUE; }
 static void title_read_guard() {
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    static int done;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return;
     InitOnceExecuteOnce(&once, title_read_guard_once, NULL, NULL);
+    __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
 }
 bool readable(const void *p, size_t n) {
     uintptr_t a = (uintptr_t)p;
@@ -1338,6 +1409,7 @@ static void res_upload(DList *l, GxResource *r) {
     PROF(PB_UPLOAD_TEX);
     title_read_guard();
     GpuRes *g = res_gpu(r);
+    g->changed_at = G.frames;
     if (g->shared) { g->dirty = false; return; }
     if (g->gpu_written) { g->dirty = false; return; }        // the GPU's bytes are its contents (CPU writes: res_sync_buffer)
     if (!g->r || !g->dirty) return;
@@ -1377,7 +1449,7 @@ static void res_upload(DList *l, GxResource *r) {
     // A buffer that went up before and was marked dirty since (Map, UpdateSubresource, a DMA write): its pages are looked
     // at again at their next use (res_mark_dirty cleared their check marks) and only the changed ones go up - copying
     // the whole buffer again was ~3.5 MB a frame for three buffers the game maps every frame.
-    if (g->buffer && !g->page_hash.empty()) { g->dirty = false; return; }
+    if (g->buffer && !g->page_hash.empty()) { g->dirty = false; return; }   // (its pages are looked at: res_mark_dirty)
     if (g->buffer && ring_read(l, r, g)) { g->dirty = false; return; }
     uint64_t pt_up = prof_begin();
     if (g->buffer) {
@@ -1394,17 +1466,17 @@ static void res_upload(DList *l, GxResource *r) {
             // a buffer placed over memory that does not reach its end (the title's allocation is shorter than the
             // buffer): the readable part, zeros after it
             ok = readable_prefix(src, mine);
-            memcpy(G.ring_cpu + off, src, ok);
-            memset(G.ring_cpu + off + ok, 0, n - ok);
             static volatile int32_t lg;
             if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 8)
                 hlog("own: buffer %p at %llx (%llu B) runs past readable memory after %llu B: the rest uploads as zeros", (void *)r,
                      (unsigned long long)r->addr, (unsigned long long)n, (unsigned long long)ok);
-        } else if (!safe_copy(G.ring_cpu + off, src, n)) {
-            memset(G.ring_cpu + off, 0, n);
         }
-        if (ts0) ts3 = now_s();
-        late_note(r, off, n);
+        // First "sent" (a change marked by another thread from here on stays marked), then the page hashes, then the bytes: what
+        // a game thread writes into the buffer meanwhile (a level streaming in) differs from the hash then and goes up at the
+        // next look. With the bytes first, a page written between the two was taken for sent and never was: part of the
+        // level's data missing until the next load, now and then (2026-12-20).
+        g->dirty = false;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         size_t pages = (n + 4095) / 4096;
         g->page_hash.resize(pages);
         g->page_frame.assign(pages, (uint32_t)(G.frames + 1));
@@ -1414,6 +1486,35 @@ static void res_upload(DList *l, GxResource *r) {
             uint64_t at = (uint64_t)i * 4096, len = n - at < 4096 ? n - at : 4096;
             g->page_hash[i] = at + len <= ok ? bytes_hash(src + at, len) : 0;
         }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (!safe_copy(G.ring_cpu + off, src, ok)) {      // (memory that went away meanwhile) page by page: the lost ones are looked at again
+            std::vector<uint8_t> lost(ok / 4096 + 2, 0);
+            uint64_t bad = copy_pages(G.ring_cpu + off, src, ok, lost.data());
+            const uint64_t lead = (uint64_t)src & 4095;   // (pages of memory, not of the buffer, when it starts inside one)
+            for (size_t i = 0; i < lost.size(); i++) {
+                if (!lost[i]) continue;
+                size_t p = (size_t)(i * 4096 > lead ? (i * 4096 - lead) / 4096 : 0);
+                for (size_t q = p; q <= p + 1 && q < pages; q++) { g->page_hash[q] = 0; g->page_frame[q] = 0; }
+            }
+            static volatile int32_t lg;
+            if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 12)
+                hlog("own: buffer %p at %llx (%llu B): %llu page(s) could not be read while it went up: sent when they can be", (void *)r,
+                     (unsigned long long)r->addr, (unsigned long long)n, (unsigned long long)bad);
+        }
+        if (ok < n) memset(G.ring_cpu + off + ok, 0, n - ok);
+        if (late_check_on()) {                        // (diagnostic) how many pages the game wrote meanwhile
+            uint64_t moved = 0;
+            for (size_t i = 0; i < pages; i++) {
+                uint64_t at = (uint64_t)i * 4096, len = n - at < 4096 ? n - at : 4096;
+                if (at + len <= ok && g->page_hash[i] && bytes_hash(src + at, len) != g->page_hash[i]) moved++;
+            }
+            static int lg;
+            if (moved && lg++ < 40)
+                hlog("own: late check: buffer %p at %llx (%llu B, bind %#x): %llu of %zu pages written while it went up", (void *)r, (unsigned long long)r->addr,
+                     (unsigned long long)n, r->bd.BindFlags, (unsigned long long)moved, pages);
+        }
+        if (ts0) ts3 = now_s();
+        late_note(r, off, n);
         res_barrier(l, g, D3D12_RESOURCE_STATE_COPY_DEST);
         l->CopyBufferRegion(g->r, 0, G.ring, off, n);
         gp_copy(n);
@@ -1471,7 +1572,7 @@ static void res_upload(DList *l, GxResource *r) {
     }
     xg_release(xc);
     G.uploads++;
-    g->dirty = false;
+    if (!g->buffer) g->dirty = false;             // (a buffer: before its bytes were read)
     g->retry_at = 0;
     if (xc && missing) {                          // the rest when the title has streamed it in
         g->dirty = true;
@@ -1488,9 +1589,10 @@ static void res_upload(DList *l, GxResource *r) {
 // drew its deep color, black - the frozen pool in mission 1). Now each GPU write over a title address notes its
 // resource (alias_wrote), and a resource over that address used afterwards gets the newest one's contents first
 // (alias_sync: a copy, when the two are the same size and format family). GUARDIANS_ALIAS_SYNC=0: as before.
-struct AliasLast { GpuRes *g; uint64_t epoch; };
+struct AliasLast { GpuRes *g; uint64_t epoch, addr; };   // (entries stay for good: resources point at them)
 static std::unordered_map<uint64_t, AliasLast> g_alias_last;      // title address -> the resource written there last
 static uint64_t g_alias_epoch;
+static uint32_t g_alias_last_gen = 1;             // bumped when an address gets its first writer
 static int64_t g_alias_copies, g_alias_skipped;
 static bool alias_sync_on() {
     static int on = -1;
@@ -1499,18 +1601,29 @@ static bool alias_sync_on() {
 }
 static void alias_wrote(GxResource *r) {
     if (!r || r->dim != 3 || !r->addr || !r->g || !r->g->r || !alias_sync_on()) return;
-    AliasLast &a = g_alias_last[r->addr];
+    if (!r->alias || r->alias->addr != r->addr) {
+        auto ins = g_alias_last.try_emplace(r->addr);
+        if (ins.second) { g_alias_last_gen++; ins.first->second.addr = r->addr; }
+        r->alias = &ins.first->second;
+    }
+    AliasLast &a = *r->alias;
+    if (a.g != r->g) tab_moved_here();
     a.g = r->g;
     a.epoch = ++g_alias_epoch;
     r->g->alias_epoch = a.epoch;
 }
 static void alias_sync(DList *l, GxResource *r) {
-    if (!r || r->dim != 3 || !r->addr || g_alias_last.empty() || !g_alias_last.count(r->addr)) return;
+    if (!r || r->dim != 3 || !r->addr) return;
+    if (!r->alias || r->alias->addr != r->addr) {
+        if (r->alias_none == g_alias_last_gen) return;
+        auto it = g_alias_last.find(r->addr);
+        if (it == g_alias_last.end()) { r->alias = NULL; r->alias_none = g_alias_last_gen; return; }
+        r->alias = &it->second;
+    }
+    AliasLast &a = *r->alias;
+    if (!a.g) return;                               // (who wrote it is gone)
     if (!r->g || !r->g->r) res_gpu(r);              // (its GPU side made now, so the copy comes before any upload)
     if (!r->g || !r->g->r) return;
-    auto it = g_alias_last.find(r->addr);
-    if (it == g_alias_last.end()) return;
-    AliasLast &a = it->second;
     if (a.g == r->g || !a.g->r || r->g->alias_epoch >= a.epoch) return;
     D3D12_RESOURCE_DESC sd = a.g->r->GetDesc(), dd = r->g->r->GetDesc();
     bool depth = ((sd.Flags | dd.Flags) & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
@@ -1544,8 +1657,8 @@ static void alias_sync(DList *l, GxResource *r) {
              (unsigned)sd.Format, (unsigned)sd.Flags, whole ? "whole" : "the part both have");
 }
 static void alias_last_forget(GpuRes *g) {
-    if (!g || g_alias_last.empty()) return;
-    for (auto it = g_alias_last.begin(); it != g_alias_last.end();) it = it->second.g == g ? g_alias_last.erase(it) : std::next(it);
+    if (!g || !g->alias_epoch) return;             // (never written through alias_wrote)
+    for (auto &e : g_alias_last) if (e.second.g == g) e.second.g = NULL;
 }
 static void res_gpu_free(GxResource *r) {
     if (!r->g) return;
@@ -1555,7 +1668,7 @@ static void res_gpu_free(GxResource *r) {
     alias_last_forget(r->g);
     if (r->g->alias_addr) {
         auto it = g_alias.find(r->g->alias_addr);
-        if (it != g_alias.end() && it->second == r->g) g_alias.erase(it);
+        if (it != g_alias.end() && it->second == r->g) { g_alias.erase(it); g_alias_gen++; }
     }
     if (r->g->own_heap) {                         // a shared draw-argument buffer: resource, heap and memory in that order
         gfx_bury(new OwnSharedBox(r->g->r, r->g->own_heap, r->cpu));
@@ -1580,14 +1693,16 @@ static void alias_forget(GxResource *r) {
     std::lock_guard<std::mutex> lk(G.lock);
     if (!r->g || !r->g->alias_addr || r->g->refs > 1) return;       // (an alias still uses it)
     auto it = g_alias.find(r->g->alias_addr);
-    if (it != g_alias.end() && it->second == r->g) g_alias.erase(it);
+    if (it != g_alias.end() && it->second == r->g) { g_alias.erase(it); g_alias_gen++; }
 }
 static void res_mark_dirty(GxResource *r) {
     r->version++;
-    if (!r->g) return;
-    r->g->dirty = true;
-    if (!r->g->page_frame.empty()) std::fill(r->g->page_frame.begin(), r->g->page_frame.end(), 0u);   // every page looked at again
-    r->g->chk_frame = 0;
+    if (r->g) {
+        r->g->dirty = true;
+        if (!r->g->page_frame.empty()) std::fill(r->g->page_frame.begin(), r->g->page_frame.end(), 0u);   // every page looked at again
+        r->g->chk_frame = 0;
+    }
+    tab_moved();                                  // (last: a table made from what was there before this is not kept)
 }
 // AVX2 (every CPU the port runs on has it; checked once, else the scalar loop below). XXH3's accumulate step: each
 // 64-bit lane adds its word (halves swapped) and the product of its key-mixed halves. For change detection only.
@@ -1654,6 +1769,59 @@ static uint64_t res_cpu_len(GpuRes *g, const uint8_t *src, uint64_t total) {
     return ok;
 }
 static bool so_live(const GpuRes *g) { return g && !g->so_rng.empty() && g->so_frame + 1 >= G.frames; }
+// A large buffer nothing of which has changed for 300 frames (the level's meshes and its data: 36 MB a frame in mission 2):
+// the pages a draw reads are looked at by the copiers (page_look), not here while the draws are recorded. What they find
+// changed goes up in front of the submission that reads it (dw_fix), and the buffer is looked at here again from the next
+// frame on (geo_looked). The game's rings change every frame, so they never come here. GUARDIANS_GEO_LATE=0: always here.
+static uint64_t g_geo_late_n, g_geo_late_hits;
+static bool geo_late_on() {
+    static int on = -1;
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_GEO_LATE", v, sizeof v) && v[0] == '0') && copy_later(); }
+    return on == 1;
+}
+static bool geo_late(GxResource *r, GpuRes *g, uint64_t off, uint64_t n) {
+    if (!geo_late_on() || !g || !g->r || g->dirty || g->shared || g->in_ring || g->gpu_written || g->changed_at + 300 > G.frames || g->page_hash.empty() ||
+        so_live(g)) return false;
+    // (readable since before this list began: then a fix may go in front of it)
+    if (g->state != D3D12_RESOURCE_STATE_GENERIC_READ || (g->moved_gen == G.list_gen && G.open)) return false;
+    const uint8_t *src = res_cpu(r);
+    uint64_t total = r->addr ? res_cpu_len(g, src, r->bd.ByteWidth) : r->bd.ByteWidth;
+    if (off >= total) return false;
+    if (off + n > total) n = total - off;
+    size_t p0 = off / 4096, p1 = (off + n - 1) / 4096;
+    if (p1 >= g->page_hash.size()) return false;
+    const uint32_t frame = (uint32_t)(G.frames + 1);
+    for (size_t p = p0; p <= p1; p++) if (!g->page_frame[p]) return false;   // (marked changed)
+    for (size_t p = p0; p <= p1;) {
+        if (g->page_frame[p] == frame) { p++; continue; }   // (looked at already in this frame)
+        size_t e = p;
+        while (e <= p1 && e - p < 32 && g->page_frame[e] != frame) g->page_frame[e++] = frame;
+        const uint64_t from = p * 4096, len = (e * 4096 < total ? e * 4096 : total) - from;
+        cp_add(NULL, src + from, len, (uint64_t) new PageLook{r, g, &g->page_hash[p], g->r, from, G.submitted + 1});
+        g_geo_late_n += e - p;
+        p = e;
+    }
+    return true;
+}
+// (the frame's end, its copies and looks done) the buffers the copiers found changed. The objects are still there: a
+// released one is freed 16 frames later.
+static void geo_looked() {
+    std::lock_guard<std::mutex> lk(g_late_lock);
+    for (const PageHit &x : g_geo_changed) {
+        g_geo_late_hits++;
+        if (!x.r->g || x.r->g != x.g) continue;
+        if (x.g->changed_at != G.frames) {
+            static int lg;
+            if (lg++ < 12) hlog("own: buffer %p (%u B at %llx, bind %#x) changed after 300 still frames", (void *)x.r, x.r->bd.ByteWidth,
+                                (unsigned long long)x.r->addr, x.r->bd.BindFlags);
+            std::fill(x.g->page_frame.begin(), x.g->page_frame.end(), 0u);
+            x.g->chk_frame = 0;
+            tab_moved();
+        }
+        x.g->changed_at = G.frames;
+    }
+    g_geo_changed.clear();
+}
 static void res_sync_buffer(DList *l, GxResource *r, uint64_t off, uint64_t n, bool every_use = false) {
     PROF(PB_SYNC);
     GpuRes *g = r->g;
@@ -1680,7 +1848,14 @@ static void res_sync_buffer(DList *l, GxResource *r, uint64_t off, uint64_t n, b
     auto flush = [&](size_t a, size_t b) {          // pages [a, b] up
         uint64_t from = a * 4096, bytes = ((b + 1) * 4096 < total ? (b + 1) * 4096 : total) - from;
         uint64_t o = ring_alloc(bytes, 256);
-        if (!safe_copy(G.ring_cpu + o, src + from, bytes)) return;   // the memory went away meanwhile: nothing goes up
+        if (!safe_copy(G.ring_cpu + o, src + from, bytes)) {   // the memory went away meanwhile: nothing goes up now, and
+            for (size_t q = a; q <= b; q++) { g->page_hash[q] = 0; g->page_frame[q] = 0; }   // the pages count as not sent
+            g->chk_frame = 0;
+            static volatile int32_t lg;
+            if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 12)
+                hlog("own: buffer %p at %llx: pages %zu..%zu could not be read: sent when they can be", (void *)r, (unsigned long long)r->addr, a, b);
+            return;
+        }
         res_barrier(l, g, D3D12_RESOURCE_STATE_COPY_DEST);
         if (so_live(g)) {                          // around what stream output wrote this frame (gx_so.inl)
             uint64_t at = from, end = from + bytes;
@@ -1697,6 +1872,7 @@ static void res_sync_buffer(DList *l, GxResource *r, uint64_t off, uint64_t n, b
             }
         } else l->CopyBufferRegion(g->r, from, G.ring, o, bytes);
         gp_copy(bytes);
+        g->changed_at = G.frames;
         g_ncp[0]++;
         G.cpu_rewrites++;
         static volatile int32_t logged;
@@ -1717,20 +1893,29 @@ static void res_sync_buffer(DList *l, GxResource *r, uint64_t off, uint64_t n, b
             if (p1 > g->chk_hi) g->chk_hi = p1;
         } else { g->chk_frame = stamp; g->chk_lo = p0; g->chk_hi = p1; }
     }
+    // Buffers the GPU writes: a quarter of their pages looked at each frame, for what the CPU may have written there. One the
+    // CPU has not touched for 300 frames is left to the copiers (geo_looked: a change brings the looks back here).
+    const bool still = gpu && geo_late_on() && g->changed_at + 300 <= G.frames;
+    uint64_t looked = 0, changed = 0;
     for (size_t p = p0; p <= p1 && p < g->page_hash.size(); p++) {
         bool up = false;
         bool look = gpu ? g->page_frame[p] == 0 || (g->page_frame[p] != frame && ((frame + p) & 3) == 0)
                         : small || g->page_frame[p] != stamp;
-        if (look) {
+        if (look && still && g->page_frame[p]) {
+            g->page_frame[p] = frame;
+            cp_add(NULL, src + p * 4096, total - p * 4096 < 4096 ? total - p * 4096 : 4096, (uint64_t) new PageLook{r, g, &g->page_hash[p], NULL, p * 4096, 0});
+        } else if (look) {
             g->page_frame[p] = gpu ? frame : stamp;
+            looked++;
             uint64_t h = bytes_hash(src + p * 4096, total - p * 4096 < 4096 ? total - p * 4096 : 4096);
             if (g_prof_on > 1) g_sync_pages[g->gpu_written][small]++;
-            if (h != HASH_FAULT && h != g->page_hash[p]) { g->page_hash[p] = h; up = true; if (g_prof_on > 1) g_sync_changed[g->gpu_written]++; }
+            if (h != HASH_FAULT && h != g->page_hash[p]) { g->page_hash[p] = h; up = true; changed++; if (g_prof_on > 1) g_sync_changed[g->gpu_written]++; }
         }
         if (up && run == SIZE_MAX) run = p;
         if (!up && run != SIZE_MAX) { flush(run, p - 1); run = SIZE_MAX; }
     }
     if (run != SIZE_MAX) flush(run, (p1 < g->page_hash.size() ? p1 : g->page_hash.size() - 1));
+    sync_top(r, looked, changed, r->bd.ByteWidth, r->bd.BindFlags, gpu, r->addr);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1863,7 +2048,16 @@ static D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc_of(GxView *v, GpuRes *g) {
 }
 static bool view_desc_ok_for(GxView *v) { return v && v->res; }
 // the descriptor of a view (made if needed); false if the resource has no GPU resource
-static bool view_cpu(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out) {
+static bool view_cpu_make(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out);
+static inline bool view_cpu(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out) {
+    if (!v || !v->res) return false;
+    const GpuRes *g = v->res->g;
+    const GpuView *gv = (const GpuView *)v->gpu;
+    if (g && g->r && gv && gv->made && gv->for_res == g->r &&
+        gv->lod == (v->kind == 0 ? (v->min_lod > v->res->min_lod ? v->min_lod : v->res->min_lod) : 0.0f)) { *out = gv->h; return true; }
+    return view_cpu_make(v, out);
+}
+static bool view_cpu_make(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out) {
     if (!view_desc_ok_for(v)) return false;
     GpuRes *g = res_gpu(v->res);
     if (!g->r) return false;
@@ -1871,6 +2065,7 @@ static bool view_cpu(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out) {
     if (!gv) { gv = new GpuView(); v->gpu = gv; }
     float lod = v->kind == 0 ? (v->min_lod > v->res->min_lod ? v->min_lod : v->res->min_lod) : 0.0f;
     if (gv->made && gv->for_res == g->r && gv->lod == lod) { *out = gv->h; return true; }
+    tab_moved_here();
     if (gv->made) {                               // its resource changed: a new slot (lists not played yet may read the old one)
         G.desc_grave.push_back({G.submitted + 1, v->kind, gv->index});
         gv->made = false;
@@ -1982,12 +2177,14 @@ static void view_gpu_free(GxView *v) {
     delete gv;
     v->gpu = NULL;
 }
+// (g_samp_epoch, gx.cpp: moved on when a sampler object gets its descriptor, or one goes (gx.cpp obj_free))
 static D3D12_CPU_DESCRIPTOR_HANDLE sampler_cpu(GxState *s) {
     if (!s) return G.null_samp;
     if (s->samp_index) return heap_cpu(G.cpu_samp, G.inc_samp, s->samp_index);
     uint32_t i = desc_alloc(G.free_samp, G.next_samp, 2048);
     if (i == ~0u) return G.null_samp;
     s->samp_index = i;
+    __atomic_add_fetch(&g_samp_epoch, 1, __ATOMIC_RELAXED);
     D3D12_SAMPLER_DESC d;
     memcpy(&d, s->desc, sizeof d);              // D3D11_SAMPLER_DESC and D3D12_SAMPLER_DESC share their layout
     D3D12_CPU_DESCRIPTOR_HANDLE h = heap_cpu(G.cpu_samp, G.inc_samp, i);
@@ -2010,6 +2207,11 @@ struct StageState {
     uint32_t last_si[N_SAMP];
     uint32_t last_sbase, last_samp_gen;
     bool last_samp_ok;
+    uint32_t last_samp_epoch;
+    // moved on with every change of its constants / resources (bind_cb, bind_srv, binds_moved), and the tables its last draw
+    // used: still right while neither these nor g_tab_epoch moved, in the same command list
+    uint32_t cb_rev, srv_rev;
+    struct Last { const GxShader *sh; uint32_t rev, epoch, gen, base; } last_cb, last_srv;
 };
 struct RState {
     StageState st[6];
@@ -2051,8 +2253,11 @@ static bool is_ours(const void *p) {
 }
 // While a bundle replays, every binding it changes is logged (the field and what it held, with that object's reference)
 // so gx_defer.inl can put them back afterwards (bundle_undo)
-struct BindUndo { GxObj **field; GxObj *was; };
+struct BindUndo { GxObj **field; GxObj *was; bool counted; };   // counted: what is bound now took a reference
 static thread_local std::vector<BindUndo> *g_bind_undo;
+// A bundle that holds its objects (hold_list) is running: what it binds needs no reference of its own - the bundle keeps it
+// for as long as it runs, and every one of its bindings is undone at its end. (Two atomic operations per binding.)
+static thread_local bool g_bind_held;
 // the list whose objects are being collected on this run (gx_defer.inl: hold_list), and the list running now (for the log)
 static std::vector<GxObj *> *g_hold;
 static const GxCmdList *g_list_now;
@@ -2076,11 +2281,26 @@ template <class T> static void set_ref(T *&slot, T *v) {
         }
         return;
     }
+    if (g_bind_undo && g_bind_held) {
+        if (v && v->dying) late_use(v);
+        g_bind_undo->push_back({(GxObj **)&slot, slot, false});
+        slot = v;
+        return;
+    }
     if (v) { if (v->dying) late_use(v); obj_addref(v); }
     T *old = slot;
     slot = v;
-    if (g_bind_undo) g_bind_undo->push_back({(GxObj **)&slot, old});   // its reference goes with the log entry
+    if (g_bind_undo) g_bind_undo->push_back({(GxObj **)&slot, old, true});   // its reference goes with the log entry
     else if (old) obj_release(old);
+}
+// constants / resources of every stage put back some other way (after a bundle, after a list with restore)
+static void binds_moved(RState *rs) { for (StageState &st : rs->st) { st.cb_rev++; st.srv_rev++; } }
+static inline void bind_cb(RState *rs, int st, UINT slot, GxResource *b, UINT off, UINT num) {
+    StageState &s = rs->st[st];
+    if (s.cb[slot] != b || s.cb_off[slot] != off) s.cb_rev++;
+    set_ref(s.cb[slot], b);
+    s.cb_off[slot] = off;
+    s.cb_num[slot] = num;
 }
 static RState *ctx_rs(GxContext *c) {
     if (!c->rs) { c->rs = new RState(); memset((void *)c->rs, 0, sizeof *c->rs); c->rs->sample_mask = 0xffffffff; }
@@ -2142,6 +2362,8 @@ static std::vector<IndDrop> g_ind_drops;
 static int64_t g_ind_late_filled, g_ind_late_checked;
 static int g_list_depth_now();                    // gx_defer.inl: command lists being replayed on this thread
 static void bind_scan_ctx();
+// the same for keys that live only in memory: a word a step (fnv's byte a step was 9% of the render thread)
+static inline uint64_t kmix(uint64_t h, uint64_t v) { h = (h ^ v) * 0x9E3779B97F4A7C15ull; return h ^ (h >> 29); }
 // A pipeline's key: the game's objects (each shader by its bytecode as made for D3D12, the layout, the states) and the
 // formats. The same objects always make the same description (gfx_desc), so the key names it.
 static uint64_t gfx_key(const RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, const DXGI_FORMAT *rtf, UINT nrt, DXGI_FORMAT dsf, UINT samples,
@@ -2286,7 +2508,7 @@ static void gfx_desc(const RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, cons
     d.DSVFormat = dsf;
     d.SampleDesc.Count = samples ? samples : 1;
 }
-static ID3D12PipelineState *gfx_pso(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, DXGI_FORMAT *rtf, UINT nrt, DXGI_FORMAT dsf, UINT samples) {
+static ID3D12PipelineState *gfx_pso_find(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, DXGI_FORMAT *rtf, UINT nrt, DXGI_FORMAT dsf, UINT samples) {
     uint64_t h = gfx_key(rs, ptype, rtf, nrt, dsf, samples, g_so_on, g_exp_depth_always);
     auto it = G.psos.find(h);
     if (it != G.psos.end()) return it->second;
@@ -2352,6 +2574,27 @@ static ID3D12PipelineState *gfx_pso(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE pt
     G.psos[h] = p;
     return p;
 }
+// The same inputs mixed quickly, and the answers kept: gfx_key is the key of the cache file (it must stay as it is), and
+// took longer to make than everything else here. ns: does the pipeline read LINK_NULL_SLOT.
+static ID3D12PipelineState *gfx_pso(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, DXGI_FORMAT *rtf, UINT nrt, DXGI_FORMAT dsf, UINT samples, bool *ns) {
+    struct E { uint64_t key; ID3D12PipelineState *p; bool ns; };
+    static E t[8192];
+    uint64_t h = kmix(0x70736f2066617374ull, (uint64_t)ptype | (uint64_t)nrt << 8 | (uint64_t)dsf << 16 | (uint64_t)samples << 32 | (uint64_t)g_so_on << 48 | (uint64_t)g_exp_depth_always << 49);
+    for (int s = 0; s < 5; s++) h = kmix(h, rs->st[s].shader ? rs->st[s].shader->hash : 0);
+    if (rs->st[ST_GS].shader) h = kmix(h, rs->st[ST_GS].shader->so_hash);
+    h = kmix(h, rs->layout ? rs->layout->hash : 0);
+    h = kmix(h, rs->blend ? rs->blend->hash : 0);
+    h = kmix(h, rs->depth ? rs->depth->hash : 0);
+    h = kmix(h, rs->raster ? rs->raster->hash : 0);
+    h = kmix(h, rs->sample_mask);
+    for (UINT i = 0; i < nrt; i++) h = kmix(h, (uint64_t)rtf[i]);
+    E &e = t[(h ^ h >> 32) & 8191];
+    if (e.p && e.key == h) { *ns = e.ns; return e.p; }
+    ID3D12PipelineState *p = gfx_pso_find(rs, ptype, rtf, nrt, dsf, samples);
+    *ns = p && g_pso_null_slot.count(p);
+    if (p) e = E{h, p, *ns};
+    return p;
+}
 static ID3D12PipelineState *cs_pso(GxShader *cs) {
     if (!cs) return NULL;
     uint64_t h = fnv(0xc0ffee, &cs->hash, 8);       // (the bytecode as made for D3D12: nothing else in its description)
@@ -2388,21 +2631,44 @@ static std::unordered_map<uint64_t, uint64_t> g_sn_last;
 static uint64_t g_sn_frame;
 // GUARDIANS_PROF=2: whether the game changes bytes after the draw that copied them, before the frame ends (if it never
 // does, the copies could be made later, off the game's thread): each copy's source hashed again at the present
-struct LateSrc { const uint8_t *p; uint64_t n, h; int kind; };   // kind: 0 title vertex/index, 1 title constants, 2 our (Map) constants
+struct LateSrc { const uint8_t *p; uint64_t n, h; int kind; const GxResource *r; uint32_t version; };   // kind: 0 title vertex/index, 1 title constants, 2 our (Map) constants
 static std::vector<LateSrc> g_late_src;
 static uint64_t g_late_bytes[3], g_late_changed[3], g_late_n[3], g_late_cn[3];
-static void late_src_note(const uint8_t *p, uint64_t n, int kind) {
-    if (g_prof_on < 2 || g_late_src.size() > 200000) return;
-    g_late_src.push_back({p, n, bytes_hash(p, n), kind});
+// GUARDIANS_LATE_CHECK=1 (diagnostic): the same without the rest of GUARDIANS_PROF=2, every 5 s in the log: does the game
+// write a draw's constants or vertices after it has issued it? (The console's GPU reads them later; here they are copied
+// when the draw is recorded.) Constants of 2 KiB and more are left out: their windows reach past what is written.
+static bool late_check_on() {
+    static int on = -1;
+    if (on < 0) { char v[8] = {}; on = env_get("GUARDIANS_LATE_CHECK", v, sizeof v) && v[0] == '1'; }
+    return on == 1;
+}
+static void late_src_note(const uint8_t *p, uint64_t n, int kind, const GxResource *r = NULL) {
+    if ((g_prof_on < 2 && !late_check_on()) || g_late_src.size() > 200000) return;
+    if (late_check_on() && kind && n >= 2048) return;
+    g_late_src.push_back({p, n, bytes_hash(p, n), kind, r, r ? r->version : 0});
 }
 static void late_src_check() {
-    if (g_prof_on < 2) return;
+    if (g_prof_on < 2 && !late_check_on()) return;
     for (const LateSrc &x : g_late_src) {
+        if (x.r && x.r->version != x.version) continue;   // (mapped again since: its next contents)
         uint64_t h = bytes_hash(x.p, x.n);
         g_late_bytes[x.kind] += x.n; g_late_n[x.kind]++;
-        if (h != x.h) { g_late_changed[x.kind] += x.n; g_late_cn[x.kind]++; }
+        if (h != x.h) {
+            g_late_changed[x.kind] += x.n; g_late_cn[x.kind]++;
+            static int lg;
+            if (late_check_on() && lg++ < 24)
+                hlog("own: late check: %s at %p (%llu B) changed between its draw and the frame's end (frame %llu)", x.kind == 0 ? "vertices / indices" : x.kind == 1 ? "title constants" : "mapped constants",
+                     (const void *)x.p, (unsigned long long)x.n, (unsigned long long)G.frames);
+        }
     }
     g_late_src.clear();
+    static uint64_t told;
+    if (late_check_on() && G.frames >= told + 600) {
+        told = G.frames;
+        hlog("own: late check: vertices / indices %llu of %llu changed after their draw, title constants %llu of %llu, mapped constants %llu of %llu",
+             (unsigned long long)g_late_cn[0], (unsigned long long)g_late_n[0], (unsigned long long)g_late_cn[1], (unsigned long long)g_late_n[1],
+             (unsigned long long)g_late_cn[2], (unsigned long long)g_late_n[2]);
+    }
 }
 static void snap_census(GxResource *r, uint64_t off, uint64_t n, D3D12_RESOURCE_STATES st) {
     int u = st == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER ? 0 : st == D3D12_RESOURCE_STATE_INDEX_BUFFER ? 1 : st == D3D12_RESOURCE_STATE_GENERIC_READ ? 2 : 3;
@@ -2427,6 +2693,36 @@ static void snap_census_log(uint64_t frames) {
         }
     memcpy(lb, g_sn_bytes, sizeof lb); memcpy(ln, g_sn_n, sizeof ln); memcpy(ls, g_sn_same, sizeof ls);
 }
+// Vertex and index data in the title's memory is copied once a frame (a mesh is drawn in the depth, shadow and color passes:
+// in several command lists). GUARDIANS_SNAP_FRAME=0: once a list, as before. GUARDIANS_SNAP_CHECK=1 (diagnostic): the
+// bytes of every repeated copy compared with the frame's first one, counted in the log.
+static bool snap_frame_on() {
+    static int on = -1;
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_SNAP_FRAME", v, sizeof v) && v[0] == '0'); }
+    return on == 1;
+}
+static void snap_check(uint64_t key, const uint8_t *p, uint64_t n, bool hit) {
+    static int on = -1;
+    if (on < 0) { char v[8] = {}; on = env_get("GUARDIANS_SNAP_CHECK", v, sizeof v) && v[0] == '1'; }
+    if (!on) return;
+    static std::unordered_map<uint64_t, uint64_t> seen;
+    static uint64_t frame = ~0ull, n_new, b_new, n_rep, b_rep, n_bad, b_bad, n_hit, logged;
+    if (frame != G.frames) { frame = G.frames; seen.clear(); }
+    uint64_t h = bytes_hash(p, n);
+    auto ins = seen.try_emplace(key, h);
+    if (hit) n_hit++;
+    if (ins.second) { n_new++; b_new += n; }
+    else {
+        n_rep++; b_rep += n;
+        if (ins.first->second != h) { n_bad++; b_bad += n; ins.first->second = h; }
+    }
+    if (G.frames >= logged + 300) {
+        logged = G.frames;
+        hlog("own: snap check: vertex / index windows: first of their frame %llu (%llu MB), again in it %llu (%llu MB; %llu from the cache), of those changed since: %llu (%llu KB)",
+             (unsigned long long)n_new, (unsigned long long)(b_new >> 20), (unsigned long long)n_rep, (unsigned long long)(b_rep >> 20), (unsigned long long)n_hit,
+             (unsigned long long)n_bad, (unsigned long long)(b_bad >> 10));
+    }
+}
 static bool buffer_address(DList *l, GxResource *r, uint64_t offset, uint64_t want, D3D12_GPU_VIRTUAL_ADDRESS *va,
                            uint64_t *size, D3D12_RESOURCE_STATES state) {
     if (!r || r->dim != 1) return false;
@@ -2441,10 +2737,13 @@ static bool buffer_address(DList *l, GxResource *r, uint64_t offset, uint64_t wa
     bool keep = resident && r->addr && n >= 2048 && (!g || !g->gpu_written) &&
                 (state == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER || state == D3D12_RESOURCE_STATE_INDEX_BUFFER);
     if (!keep && (!g || !g->gpu_written) && !so_live(g) && !r->own_shared && r->bd.ByteWidth <= SNAPSHOT_MAX) {   // (shared args: read live)
-        uint64_t key = fnv(fnv(fnv(1469598103934665603ull, &r, 8), &offset, 8), &n, 8);
-        key = fnv(key, &r->version, 4);
+        uint64_t key = kmix(kmix(kmix(kmix(1469598103934665603ull, (uint64_t)r), offset), n), r->version);
         uint64_t hit;
-        if (g_snap_cache.find(key, &hit)) { *va = G.ring_gpu + hit; *size = n; return true; }
+        const bool geo = r->addr && (state == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER || state == D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        SnapCache &cache = geo && snap_frame_on() ? g_snap_frame : g_snap_cache;
+        const bool found = cache.find(key, &hit);
+        if (geo) snap_check(key, res_cpu(r) + offset, n, found);
+        if (found) { *va = G.ring_gpu + hit; *size = n; return true; }
         PROF(PB_SNAP);
         if (g_prof_on > 1) { snap_census(r, offset, n, state); if (r->addr) late_src_note(res_cpu(r) + offset, n, 0); }
         uint64_t o = ring_alloc(n, 256);
@@ -2452,7 +2751,7 @@ static bool buffer_address(DList *l, GxResource *r, uint64_t offset, uint64_t wa
             cp_add(G.ring_cpu + o, res_cpu(r) + offset, n, g_prof_on > 1 ? bytes_hash(res_cpu(r) + offset, n) | 1 : 0);
         else title_snapshot(G.ring_cpu + o, res_cpu(r) + offset, n, r->addr != 0);
         if (!offset) late_note(r, o, n);
-        g_snap_cache.put(key, o);
+        cache.put(key, o);
         *va = G.ring_gpu + o;
         *size = n;
         G.snapshots++;
@@ -2461,8 +2760,20 @@ static bool buffer_address(DList *l, GxResource *r, uint64_t offset, uint64_t wa
     }
     g = res_gpu(r);
     if (!g->r) return false;
-    res_upload(l, r);
-    res_sync_buffer(l, r, offset, n, keep);
+    res_upload_q(l, r);
+    // Vertex and index windows of a large buffer: looked at (its pages hashed) at their first use in the frame, as the small
+    // ones are copied once a frame; the bytes a window was drawn with do not change before the frame is over.
+    const bool win = !keep && r->addr && !g->gpu_written && snap_frame_on() &&
+                     (state == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER || state == D3D12_RESOURCE_STATE_INDEX_BUFFER);
+    uint64_t wkey = 0, whit;
+    if (win) {
+        wkey = kmix(kmix(kmix(kmix(0x77696e646f77ull, (uint64_t)r), offset), n), r->version);
+        const bool seen = g_snap_frame.find(wkey, &whit);
+        snap_check(wkey, res_cpu(r) + offset, n, seen);
+        if (seen) wkey = 0;
+    }
+    if (!win || (wkey && !geo_late(r, g, offset, n))) res_sync_buffer(l, r, offset, n, keep);
+    if (wkey) g_snap_frame.put(wkey, 0);
     res_barrier(l, g, state);
     *va = g->r->GetGPUVirtualAddress() + offset;
     *size = n;
@@ -2478,17 +2789,19 @@ static bool buffer_address_range(DList *l, GxResource *r, uint64_t offset, uint6
     uint64_t total = r->bd.ByteWidth > offset ? r->bd.ByteWidth - offset : 0;
     if (hi > total) hi = total;
     if (lo >= hi) return false;
-    uint64_t key = fnv(fnv(fnv(fnv(0x7672616e67650001ull, &r, 8), &offset, 8), &lo, 8), &hi, 8);
-    key = fnv(key, &r->version, 4);
+    uint64_t key = kmix(kmix(kmix(kmix(kmix(0x7672616e67650001ull, (uint64_t)r), offset), lo), hi), r->version);
     uint64_t hit;
-    if (g_snap_cache.find(key, &hit)) { *va = G.ring_gpu + hit; *size = hi; return true; }
+    SnapCache &cache = r->addr && snap_frame_on() ? g_snap_frame : g_snap_cache;
+    const bool found = cache.find(key, &hit);
+    if (r->addr) snap_check(key, res_cpu(r) + offset + lo, hi - lo, found);
+    if (found) { *va = G.ring_gpu + hit; *size = hi; return true; }
     PROF(PB_SNAP);
     uint64_t o = ring_alloc(hi, 256);
-    if (r->addr) late_src_note(res_cpu(r) + offset + lo, hi - lo, 0);
+    if (r->addr) late_src_note(res_cpu(r) + offset + lo, hi - lo, 0, r);
     if (r->addr && copy_later())                  // vertex data in the title's memory: copied by the worker
         cp_add(G.ring_cpu + o + lo, res_cpu(r) + offset + lo, hi - lo, g_prof_on > 1 ? bytes_hash(res_cpu(r) + offset + lo, hi - lo) | 1 : 0);
     else title_snapshot(G.ring_cpu + o + lo, res_cpu(r) + offset + lo, hi - lo, r->addr != 0);
-    g_snap_cache.put(key, o);
+    cache.put(key, o);
     *va = G.ring_gpu + o;
     *size = hi;
     G.snapshots++;
@@ -2759,7 +3072,7 @@ static bool srv_record_copy_on() {
     return on == 1;
 }
 static uint64_t srv_record_copy(GxResource *r, uint64_t elem) {
-    uint64_t key = fnv(fnv(fnv(0x7265636f72640001ull, &r, 8), &elem, 8), &r->version, 4), o = 0;
+    uint64_t key = kmix(kmix(kmix(0x7265636f72640001ull, (uint64_t)r), elem), r->version), o = 0;
     if (g_snap_cache.find(key, &o)) return o;
     uint64_t n = r->bd.ByteWidth;
     o = (ring_alloc(n + elem, 256) + elem - 1) / elem * elem;
@@ -2786,7 +3099,7 @@ static void htile_note(uint64_t addr, uint64_t bytes, uint32_t value) {
         if (h.addr == addr) { if (bytes > h.bytes) h.bytes = bytes; h.value = value; return; }
     g_htile.push_back({addr, bytes, value});
 }
-static bool htile_srv(DList *l, GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
+static bool htile_srv(GxView *v, ID3D12Resource **rout, D3D12_SHADER_RESOURCE_VIEW_DESC *dout) {
     GxResource *r = v->res;
     if (!r || r->dim != 1 || !r->addr || r->htile_value == 1) return false;
     if (!r->htile_value) {                        // looked up once per buffer (the depth targets are placed at the start)
@@ -2822,7 +3135,8 @@ static bool htile_srv(DList *l, GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
     if (d.Format != DXGI_FORMAT_UNKNOWN && d.Format != DXGI_FORMAT_R32_TYPELESS) { UINT bpe, blk; fmt_info(d.Format, &bpe, &blk); elem = bpe ? bpe : 4; }
     d.Buffer.FirstElement = 0;                    // (the same value everywhere)
     if ((uint64_t)d.Buffer.NumElements * elem > BYTES) d.Buffer.NumElements = (UINT)(BYTES / elem);
-    l->MkSrv(bufs[k], &d, dst);
+    *rout = bufs[k];
+    *dout = d;
     return true;
 }
 // A plain R32 texture the title makes over a depth buffer's memory to read its depth (2026-12-16): the half-resolution
@@ -2831,9 +3145,12 @@ static bool htile_srv(DList *l, GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
 // formats), so the downsample read zeros: the half-resolution depth and its smaller levels were 0 everywhere (the
 // water took itself for bottomless: black). Such a view, on a texture the GPU never wrote itself, goes onto the depth
 // buffer's depth plane instead (its shadow copy while that buffer is the draw's depth target). GUARDIANS_ALIAS_SYNC=0: off.
-static bool alias_depth_srv(DList *l, GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst) {
+static bool alias_depth_srv(DList *l, GxView *v, ID3D12Resource **rout, D3D12_SHADER_RESOURCE_VIEW_DESC *dout) {
     GxResource *r = v->res;
     if (!r || r->dim != 3 || !r->addr || !r->g || r->g->gpu_written || g_alias.empty() || !alias_sync_on()) return false;
+    if (r->dsa_none == g_alias_gen) return false;   // looked up before, and nothing in g_alias changed since
+    const uint32_t none = r->dsa_none;
+    r->dsa_none = g_alias_gen;
     auto it = g_alias.find(r->addr);              // the GPU side made first over that memory
     GpuRes *dg = it != g_alias.end() ? it->second : NULL;
     if (!dg || dg == r->g || !dg->r) return false;
@@ -2844,8 +3161,11 @@ static bool alias_depth_srv(DList *l, GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst
     const D3D11_SHADER_RESOURCE_VIEW_DESC *s = (const D3D11_SHADER_RESOURCE_VIEW_DESC *)v->desc;
     UINT vf = s->Format ? s->Format : res_format(r);
     if ((vf != DXGI_FORMAT_R32_FLOAT && vf != DXGI_FORMAT_R32_TYPELESS) || (s->ViewDimension != 0 && s->ViewDimension != 4) || r->t2.Width != dd.Width ||
-        r->t2.Height < dd.Height)
+        r->t2.Height < dd.Height) {
+        r->dsa_none = none;                       // (this view's answer, not the texture's)
         return false;
+    }
+    r->dsa_none = none;
     ID3D12Resource *src = dg->r;
     if (dg == g_cur_dsv) { if (!(src = depth_shadow(l, dg))) return false; }
     else res_barrier(l, dg, (D3D12_RESOURCE_STATES)(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
@@ -2854,7 +3174,8 @@ static bool alias_depth_srv(DList *l, GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE dst
     d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     d.Texture2D.MipLevels = 1;
-    l->MkSrv(src, &d, dst);
+    *rout = src;
+    *dout = d;
     static volatile int32_t n;
     if (__atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 4)
         hlog("own: alias depth view at %llx: the %ux%u R32 texture reads the %llux%u depth buffer's depth plane%s", (unsigned long long)r->addr, r->t2.Width,
@@ -2942,26 +3263,57 @@ static void tex_log_quads(const StageState &st) {
     }
     hlog("own: tex log: frame %llu: HUD quad at %g,%g scale %g,%g bounds %g %g %g %g:%s", (unsigned long long)G.frames, f[12], f[13], f[0], f[5], f[56], f[57], f[58], f[59], t.c_str());
 }
-static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base, GxView **uavs,
-                         const uint32_t *ud = NULL, const uint32_t *uav_off = NULL) {
-    // constant buffers
-    UINT nwrite = st.shader ? (st.shader->srv_used < N_SRV ? st.shader->srv_used : N_SRV) : N_SRV;
-    if (!G.tier3) nwrite = N_SRV;
-    uint32_t base = gv_alloc(compute || !G.tier3 ? N_CBV + N_SRV + (compute ? N_UAV : 0) : N_CBV + nwrite);
-    uint64_t pt = prof_begin();
-    cb_log(st);
-    if (g_prof_on > 1 && st.shader) {
-        int sg = compute ? 5 : (int)(root_base / 3);
-        for (UINT i = 0; i < N_CBV; i++) if (st.shader->cb_vec4[i]) g_cb_slot_use[sg][i]++;
-        g_cb_tables[sg]++;
+// GUARDIANS_TABLE_STATS=1 (diagnostic): how often a stage's resources / constants are those of its last table in the same
+// command list, or of any table in it; and, for constants in the title's memory bound again in the same list at the same
+// place, whether their bytes had changed (on the console the GPU reads them when the draw runs: they must not)
+static struct { int on = -1; uint32_t gen; std::unordered_set<uint64_t> srv, cbv; std::unordered_map<uint64_t, uint64_t> cb;
+                uint64_t n, srv_last, srv_seen, cbv_last, cbv_seen, rep[2], changed[2], slots, frames; } TS;
+static void table_stats(StageState &st, int stage) {
+    if (TS.on < 0) { char v[8] = {}; TS.on = env_get("GUARDIANS_TABLE_STATS", v, sizeof v) && v[0] == '1'; }
+    if (!TS.on || !st.shader) return;
+    static uint64_t ls[6], lc[6];
+    if (TS.gen != G.list_gen) { TS.gen = G.list_gen; TS.srv.clear(); TS.cbv.clear(); TS.cb.clear(); memset(ls, 0, sizeof ls); memset(lc, 0, sizeof lc); }
+    uint64_t h = 1, c = 2;
+    for (int w = 0; w < 2; w++)
+        for (uint64_t m = st.shader->srv_mask[w]; m; m &= m - 1) { UINT i = w * 64 + (UINT)__builtin_ctzll(m); h = kmix(kmix(h, i), (uint64_t)st.srv[i]); TS.slots++; }
+    for (uint32_t m = st.shader->cb_mask; m; m &= m - 1) {
+        UINT i = (UINT)__builtin_ctz(m);
+        GxResource *cb = st.cb[i];
+        c = kmix(kmix(kmix(kmix(c, i), (uint64_t)cb), st.cb_off[i]), st.shader->cb_vec4[i]);
+        if (!cb || cb->dim != 1 || !cb->addr || (cb->g && cb->g->gpu_written)) continue;
+        uint64_t n = st.shader->cb_vec4[i] * 16ull, off = st.cb_off[i];
+        if (off >= cb->bd.ByteWidth) continue;
+        if (off + n > cb->bd.ByteWidth) n = cb->bd.ByteWidth - off;
+        uint64_t b = bytes_hash((const uint8_t *)cb->addr + off, n), k = kmix(kmix(kmix(3, (uint64_t)cb), off), n);
+        auto ins = TS.cb.try_emplace(k, b);
+        if (ins.second) continue;
+        TS.rep[n >= 2048]++;
+        if (ins.first->second != b) { TS.changed[n >= 2048]++; ins.first->second = b; }
     }
-    for (UINT i = 0; i < N_CBV; i++) {
-        if (G.tier3 && st.shader && !st.shader->cb_vec4[i] && !(compute && i == 13 && ud)) continue;   // not read: left unwritten
-        D3D12_CPU_DESCRIPTOR_HANDLE dst = heap_cpu(G.gpu_view, G.inc_view, base + i);
+    TS.n++;
+    if (ls[stage] == h) TS.srv_last++;
+    if (lc[stage] == c) TS.cbv_last++;
+    ls[stage] = h; lc[stage] = c;
+    if (!TS.srv.insert(h).second) TS.srv_seen++;
+    if (!TS.cbv.insert(c).second) TS.cbv_seen++;
+    if (G.frames >= TS.frames + 300) {
+        TS.frames = G.frames;
+        hlog("own: table stats: %llu tables (%.1f resource slots each); resources as the stage's last %.1f%%, as any in the list %.1f%%; constants as the last %.1f%%, as any %.1f%%; "
+             "title constants bound again: %llu under 2 KiB (%llu changed), %llu larger (%llu changed)", (unsigned long long)TS.n, (double)TS.slots / TS.n, 100.0 * TS.srv_last / TS.n,
+             100.0 * TS.srv_seen / TS.n, 100.0 * TS.cbv_last / TS.n, 100.0 * TS.cbv_seen / TS.n, (unsigned long long)TS.rep[0], (unsigned long long)TS.changed[0],
+             (unsigned long long)TS.rep[1], (unsigned long long)TS.changed[1]);
+        TS.n = TS.srv_last = TS.srv_seen = TS.cbv_last = TS.cbv_seen = TS.slots = 0;
+    }
+}
+// One constant buffer of a stage for the next draw or dispatch: its bytes where the GPU reads them, its view in out.cd.
+// live: the next use must come here again even when nothing seems to have changed. false: nothing bound (a null view).
+struct CbBind { D3D12_CONSTANT_BUFFER_VIEW_DESC cd; bool live; };
+static bool cb_bind(DList *l, StageState &st, UINT i, bool compute, int stage, const uint32_t *ud, CbBind &out) {
         // Constants: the window (up to 64 KiB from the bound offset) copied into the ring, 256-byte aligned as D3D12
         // wants - Halo binds constants at 16-byte offsets inside big arenas (an unaligned CBV removed the device).
         GxResource *cb = st.cb[i];
         bool done = false;
+        out.live = false;
         if (cb && cb->dim == 1) {
             uint64_t off = st.cb_off[i], total = cb->bd.ByteWidth;
             uint64_t n = off < total ? total - off : 0;
@@ -2970,6 +3322,7 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
             if (!decl) n = 0;                       // the shader does not read it
             else if (n > decl) n = decl;
             if (n && (!cb->g || !cb->g->gpu_written) && cb_late_on()) {   // written by the CPU: copied when the list closes
+                out.live = true;
                 uint64_t key = fnv(fnv(fnv(fnv(0x63626c6174650001ull, &cb, 8), &off, 8), &n, 8), &g_cb_late_gen, 8), o;
                 auto it = g_cb_late_at.find(key);
                 if (it != g_cb_late_at.end()) o = it->second;
@@ -2983,50 +3336,60 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
                     G.snap_bytes += n;
                 }
                 D3D12_CONSTANT_BUFFER_VIEW_DESC cd = {G.ring_gpu + o, (UINT)((n + 255) & ~255ull)};
-                l->MkCbv(&cd, dst);
+                out.cd = cd;
                 done = true;
             } else if (n && (!cb->g || !cb->g->gpu_written)) {
-                if (g_prof_on > 1) { g_cb_shader = st.shader; g_cb_slot = i; cb_census(cb, off, n, compute ? 5 : (int)(root_base / 3)); }
+                if (g_prof_on > 1) { g_cb_shader = st.shader; g_cb_slot = i; cb_census(cb, off, n, stage); }
                 // The copy this list already has of the same bytes, when nothing can have changed them: engine-owned
                 // memory changes only through Map / UpdateSubresource / copies (its version); title memory, 2 KiB and up,
                 // by its bytes' hash (cheaper than copying them into the write-combined ring again). Most draws bind
                 // the same 24 KiB vertex constants as the draw before them: 55 of 66 MB a frame were repeats.
                 uint64_t o = 0, key = 0;
                 bool reuse = false;
-                if (!cb->addr) {
-                    key = fnv(fnv(fnv(fnv(0x6362636263626362ull, &cb, 8), &off, 8), &n, 8), &cb->version, 4);
+                if (cb->addr && n < 2048) {
+                    // Small ones in the title's memory, bound again in this command list at the same place: the copy it has
+                    // (the GPU would read them when the draw runs, so the game cannot change them in between; 19.9 million
+                    // such binds looked at, none had changed). Larger windows do change: they reach past what is written.
+                    static int again = -1;
+                    if (again < 0) { char v[8]; again = !(env_get("GUARDIANS_CB_AGAIN", v, sizeof v) && v[0] == '0'); }
+                    if (again) { key = kmix(kmix(kmix(0x6362736d616c6c01ull, (uint64_t)cb), off), n); reuse = g_snap_cache.find(key, &o); }
+                    else out.live = true;
+                } else if (!cb->addr) {
+                    key = kmix(kmix(kmix(kmix(0x6362636263626362ull, (uint64_t)cb), off), n), cb->version);
                     reuse = g_snap_cache.find(key, &o);
                 } else if (n >= 2048) {
+                    out.live = true;                  // looked at on every use
                     uint64_t h = bytes_hash(res_cpu(cb) + off, n);
                     if (h != HASH_FAULT) {
-                        key = fnv(fnv(fnv(fnv(0x6362000163620001ull, &cb, 8), &off, 8), &n, 8), &h, 8);
+                        key = kmix(kmix(kmix(kmix(0x6362000163620001ull, (uint64_t)cb), off), n), h);
                         reuse = g_snap_cache.find(key, &o);
                     }
                 }
                 if (!reuse) {
                     o = ring_alloc(n, 256);
-                    late_src_note(res_cpu(cb) + off, n, cb->addr ? 1 : 2);
+                    late_src_note(res_cpu(cb) + off, n, cb->addr ? 1 : 2, cb);
                     title_snapshot(G.ring_cpu + o, res_cpu(cb) + off, n, cb->addr != 0);
                     if (key) g_snap_cache.put(key, o);
                     G.snapshots++;
                     G.snap_bytes += n;
                 }
                 D3D12_CONSTANT_BUFFER_VIEW_DESC cd = {G.ring_gpu + o, (UINT)((n + 255) & ~255ull)};
-                l->MkCbv(&cd, dst);
+                out.cd = cd;
                 done = true;
             } else if (n && cb->g && cb->g->r && (off & 255) == 0) {        // written by the GPU: the buffer itself
                 res_sync_buffer(l, cb, off, n);
                 res_barrier(l, cb->g, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
                 D3D12_CONSTANT_BUFFER_VIEW_DESC cd = {cb->g->r->GetGPUVirtualAddress() + off, (UINT)((n + 255) & ~255ull)};
-                l->MkCbv(&cd, dst);
+                out.cd = cd;
                 done = true;
             } else if (n && cb->g && cb->g->r) {          // written by the GPU at an offset D3D12 cannot bind: a GPU copy
                 if (g_prof_on > 1) cbs_census(cb, off, n);
                 res_sync_buffer(l, cb, off, n);
                 D3D12_GPU_VIRTUAL_ADDRESS va;
+                out.live = true;
                 if (shift_cbv(l, cb->g, off, n, &va) || cbs_copy(l, cb->g, off, n, &va)) {
                     D3D12_CONSTANT_BUFFER_VIEW_DESC cd = {va, (UINT)((n + 255) & ~255ull)};
-                    l->MkCbv(&cd, dst);
+                    out.cd = cd;
                     done = true;
                 }
                 static volatile int32_t w;
@@ -3040,23 +3403,18 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
             memset(G.ring_cpu + o, 0, 256);
             memcpy(G.ring_cpu + o, ud, 64);
             D3D12_CONSTANT_BUFFER_VIEW_DESC cd = {G.ring_gpu + o, 256};
-            l->MkCbv(&cd, dst);
+            out.cd = cd;
             done = true;
         }
-        if (!done) l->CopyDesc(dst, G.null_cbv);
-    }
-    // shader resources: only the slots the shader declares get a descriptor (the rest of the table is never read; resource
-    // binding tier 3 lets it stay unwritten) - writing all 128 for every stage of every draw was most of a frame's CPU time
-    prof_end(PB_CBV, pt);
-    pt = prof_begin();
-    UINT nsrv = st.srv_count < N_SRV ? st.srv_count : N_SRV;
-    const bool texlog = tex_log_on();
-    for (UINT i = 0; i < nwrite; i++) {
-        D3D12_CPU_DESCRIPTOR_HANDLE dst = heap_cpu(G.gpu_view, G.inc_view, base + N_CBV + i);
-        GxView *v = i < nsrv ? st.srv[i] : NULL;
-        if (texlog) { tex_log("read through", v, st.shader ? st.shader->hash : 0); if (!i) tex_log_quads(st); }
+        return done;
+}
+// One shader resource of a stage: uploaded, synced and in the right state; its descriptor is a copy of src, or made from
+// r and d (mk). live: as above.
+struct SrvBind { D3D12_CPU_DESCRIPTOR_HANDLE src; ID3D12Resource *r; D3D12_SHADER_RESOURCE_VIEW_DESC d; bool mk, live; };
+static void srv_bind(DList *l, GxView *v, SrvBind &o) {
+        o.mk = o.live = false;
         D3D12_CPU_DESCRIPTOR_HANDLE src;
-        if (v && v->res && v->res->dim == 1 && !g_htile.empty() && htile_srv(l, v, dst)) continue;   // a depth target's HTILE: all expanded
+        if (v && v->res && v->res->dim == 1 && v->res->htile_value != 1 && !g_htile.empty() && htile_srv(v, &o.r, &o.d)) { o.mk = true; return; }   // a depth target's HTILE: all expanded
         if (v && v->res && v->res->dim == 1 && (!v->res->g || !v->res->g->gpu_written) && v->res->bd.ByteWidth <= SNAPSHOT_MAX) {
             // a small CPU-written buffer: an SRV on this draw's copy in the upload ring
             D3D12_GPU_VIRTUAL_ADDRESS va; uint64_t n;
@@ -3065,29 +3423,30 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
             if (d.Format != DXGI_FORMAT_UNKNOWN && d.Format != DXGI_FORMAT_R32_TYPELESS) { UINT bpe, blk; fmt_info(d.Format, &bpe, &blk); elem = bpe; }
             if (256 % elem && srv_record_copy_on()) {   // records whose size does not divide 256: a copy that starts on one
                 d.Buffer.FirstElement += srv_record_copy(v->res, elem) / elem;
-                l->MkSrv(G.ring, &d, dst);
-                continue;
+                o.mk = true; o.r = G.ring; o.d = d;
+                return;
             }
             if (buffer_address(l, v->res, 0, 0, &va, &n, D3D12_RESOURCE_STATE_GENERIC_READ)) {
                 // the copy starts at ring offset (va - ring base): express FirstElement in elements from the ring start
                 uint64_t off = va - G.ring_gpu;
                 if (off % elem == 0) {
                     d.Buffer.FirstElement += off / elem;
-                    l->MkSrv(G.ring, &d, dst);
-                    continue;
+                    o.mk = true; o.r = G.ring; o.d = d;
+                    return;
                 }
             }
-            l->CopyDesc(dst, G.null_srv);
-            continue;
+            o.src = G.null_srv;
+            return;
         }
         if (v && g_dsv_shadow && v->res->g == g_cur_dsv) {
             alias_sync(l, v->res);
             ID3D12Resource *sh = depth_shadow(l, g_cur_dsv);
             if (sh) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC sd = srv_desc_of(v, v->res->g);
-                l->MkSrv(sh, &sd, dst);
-            } else l->CopyDesc(dst, G.null_srv);
-            continue;
+                o.mk = true; o.r = sh; o.d = sd;
+            } else o.src = G.null_srv;
+            o.live = true;                        // (a copy of the depth buffer, taken again after each draw that writes it)
+            return;
         }
         if (v && view_cpu(v, &src)) {
             if (v->res->dim == 1 && v->res->addr && v->res->bd.StructureByteStride) {
@@ -3095,7 +3454,7 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
                 if (sd->ViewDimension == D3D11_SRV_DIMENSION_BUFFER && sd->Buffer.NumElements)
                     g_up_need = ((uint64_t)sd->Buffer.FirstElement + sd->Buffer.NumElements) * v->res->bd.StructureByteStride;
             }
-            if (v->res->dim == 3 && alias_depth_srv(l, v, dst)) continue;
+            if (v->res->dim == 3 && alias_depth_srv(l, v, &o.r, &o.d)) { o.mk = o.live = true; g_up_need = 0; return; }
             if (v->res->dim == 3) alias_sync(l, v->res);
             res_upload_q(l, v->res);
             if (v->res->dim == 3 && v->res->g && v->res->g->ujob && v->res->g->sub_up.empty() && !v->res->g->gpu_written &&
@@ -3108,13 +3467,218 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
                          (unsigned long long)G.frames, (void *)v->res, v->res->t2.Width, v->res->t2.Height, v->res->t2.MipLevels, (unsigned)v->res->t2.Format,
                          (unsigned long long)v->res->addr);
             }
-            if (v->res->dim == 1) res_sync_buffer(l, v->res, 0, v->res->bd.ByteWidth);
+            if (v->res->dim == 1) {
+                // (the whole buffer looked at already in this list, and nothing moved since: most uses)
+                GpuRes *bg = v->res->g;
+                const uint64_t tag = (uint64_t)G.list_gen << 32 | g_tab_epoch;
+                const uint64_t need = g_up_need ? g_up_need : ~0ull;   // (0: all of it)
+                if (bg->sync_tag != tag || need > bg->sync_need) {
+                    const TabWatch sw;
+                    if (!geo_late(v->res, bg, 0, v->res->bd.ByteWidth)) res_sync_buffer(l, v->res, 0, v->res->bd.ByteWidth);
+                    bg->sync_tag = sw.quiet() ? (uint64_t)G.list_gen << 32 | (uint32_t)(sw.epoch + (g_tab_own - sw.own)) : 0;
+                    bg->sync_need = need;
+                }
+            }
             g_up_need = 0;
             D3D12_RESOURCE_STATES want = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if (v->res->g == g_cur_dsv) want |= D3D12_RESOURCE_STATE_DEPTH_READ;   // sampled while bound for depth
             res_barrier(l, v->res->g, want);
-            l->CopyDesc(dst, src);
-        } else l->CopyDesc(dst, G.null_srv);
+            o.src = src;
+            // looked at again at its next use: a texture still on its way up, or one whose memory another one was written over
+            const GpuRes *g = v->res->g;
+            if (g->dirty || g->ujob || (v->res->alias && v->res->alias->g && v->res->alias->g != g)) o.live = true;
+        } else { o.src = G.null_srv; if (v) o.live = true; }
+}
+static inline uint64_t srv_bind_key(uint64_t h, UINT i, const SrvBind &o) {
+    if (!o.mk) return kmix(kmix(h, i), o.src.ptr);
+    const uint64_t *w = (const uint64_t *)&o.d;
+    h = kmix(kmix(h, i | 0x100), (uint64_t)o.r);
+    for (size_t k = 0; k < sizeof o.d / 8; k++) h = kmix(h, w[k]);
+    return h;
+}
+// Tables made in the open command list, by key: first by what is bound (good while g_tab_epoch stands still), then by the
+// descriptors that came out (good for the whole list: a descriptor table does not change once it is made)
+struct TabCache {
+    static const uint32_t N = 1 << 14;
+    struct E { uint64_t key; uint32_t base, epoch, gen, pad; };
+    E e[N];
+    E *find(uint64_t key) {
+        for (uint32_t i = (uint32_t)(key ^ key >> 32) & (N - 1), k = 0; k < 16; i = (i + 1) & (N - 1), k++) {
+            if (e[i].gen != G.list_gen) return NULL;
+            if (e[i].key == key) return &e[i];
+        }
+        return NULL;
+    }
+    void put(uint64_t key, uint32_t base, uint32_t epoch) {
+        for (uint32_t i = (uint32_t)(key ^ key >> 32) & (N - 1), k = 0; k < 16; i = (i + 1) & (N - 1), k++)
+            if (e[i].gen != G.list_gen || e[i].key == key) { e[i] = E{key, base, epoch, G.list_gen, 0}; return; }
+    }
+};
+static TabCache g_tab_bound, g_tab_made;
+static uint32_t stage_samplers(StageState &st);
+static inline void gfx_table(DList *l, UINT root, D3D12_GPU_DESCRIPTOR_HANDLE h) {
+    if (EC.tab[root] == h.ptr) return;
+    EC.tab[root] = h.ptr;
+    l->SetGraphicsRootDescriptorTable(root, h);
+}
+// A graphics stage's tables for the next draw. Nearly every draw repeats resources another draw of the same list had (95 %)
+// and half repeat its constants too: those tables are used again instead of being written again, descriptor by descriptor,
+// here and by the players.
+static void stage_tables_gfx(DList *l, StageState &st, int s) {
+    GxShader *sh = st.shader;
+    uint64_t pt = prof_begin();
+    if (TS.on) table_stats(st, s);
+    cb_log(st);
+    const uint32_t gen = G.list_gen;
+    if (sh->cb_mask && st.last_cb.sh == sh && st.last_cb.rev == st.cb_rev && st.last_cb.epoch == g_tab_epoch && st.last_cb.gen == gen) {
+        gfx_table(l, s * 3 + RS_CBV, heap_gpu(G.gpu_view, G.inc_view, st.last_cb.base));
+        g_tab_n[0][0]++;
+    } else if (sh->cb_mask) {
+        bool keeps = true;
+        uint64_t h = 0x7461626c65636231ull;
+        for (uint32_t m = sh->cb_mask; m; m &= m - 1) {
+            const UINT i = (UINT)__builtin_ctz(m);
+            h = kmix(kmix(h, (uint64_t)st.cb[i] ^ (uint64_t)i << 56), (uint64_t)st.cb_off[i] << 32 | sh->cb_vec4[i]);
+        }
+        uint32_t base;
+        TabCache::E *e = g_tab_bound.find(h);
+        uint32_t stamp = g_tab_epoch;
+        if (e && e->epoch == stamp) { base = e->base; g_tab_n[0][0]++; }
+        else {
+            CbBind o[N_CBV];
+            bool live = false;
+            const TabWatch tw;
+            uint32_t ok = 0;
+            uint64_t k = 0x7461626c65636232ull;
+            for (uint32_t m = sh->cb_mask; m; m &= m - 1) {
+                const UINT i = (UINT)__builtin_ctz(m);
+                if (cb_bind(l, st, i, false, s, NULL, o[i])) { ok |= 1u << i; k = kmix(kmix(k, o[i].cd.BufferLocation), o[i].cd.SizeInBytes | (uint64_t)i << 32); }
+                else k = kmix(k, i | 0x100);
+                live = live || o[i].live;
+            }
+            if ((e = g_tab_made.find(k))) { base = e->base; g_tab_n[0][1]++; }
+            else {
+                base = gv_alloc(32 - (uint32_t)__builtin_clz(sh->cb_mask));
+                for (uint32_t m = sh->cb_mask; m; m &= m - 1) {
+                    const UINT i = (UINT)__builtin_ctz(m);
+                    D3D12_CPU_DESCRIPTOR_HANDLE dst = heap_cpu(G.gpu_view, G.inc_view, base + i);
+                    if (ok >> i & 1) l->MkCbv(&o[i].cd, dst); else l->CopyDesc(dst, G.null_cbv);
+                }
+                g_tab_made.put(k, base, 0);
+                g_tab_n[0][2]++;
+                if (prof_on()) {
+                    static D3D12_GPU_VIRTUAL_ADDRESS was[6][N_CBV];
+                    g_cb_tabs[s]++;
+                    for (uint32_t m = ok; m; m &= m - 1) {
+                        const UINT i = (UINT)__builtin_ctz(m);
+                        if (was[s][i] != o[i].cd.BufferLocation) { g_cb_moved[s][i]++; was[s][i] = o[i].cd.BufferLocation; }
+                    }
+                }
+            }
+            const uint32_t now = tw.epoch;
+            if (!tw.still()) live = true;         // (the next draw with these makes sure, and keeps it)
+            if (!live) g_tab_bound.put(h, base, now);
+            keeps = !live;
+            stamp = now;
+        }
+        st.last_cb = {keeps ? sh : NULL, st.cb_rev, stamp, gen, base};
+        gfx_table(l, s * 3 + RS_CBV, heap_gpu(G.gpu_view, G.inc_view, base));
+    }
+    prof_end(PB_CBV, pt);
+    pt = prof_begin();
+    if (sh->srv_used && st.last_srv.sh == sh && st.last_srv.rev == st.srv_rev && st.last_srv.epoch == g_tab_epoch && st.last_srv.gen == gen && !g_dsv_shadow) {
+        gfx_table(l, s * 3 + RS_SRV, heap_gpu(G.gpu_view, G.inc_view, st.last_srv.base));
+        g_tab_n[1][0]++;
+    } else if (sh->srv_used) {
+        bool keeps = true;
+        const bool texlog = tex_log_on();
+        const UINT nsrv = st.srv_count < N_SRV ? st.srv_count : N_SRV;
+        uint64_t h = 0x7461626c65737231ull;
+        for (int w = 0; w < 2; w++)
+            for (uint64_t m = sh->srv_mask[w]; m; m &= m - 1) {
+                const UINT i = w * 64 + (UINT)__builtin_ctzll(m);
+                h = kmix(h, (uint64_t)(i < nsrv ? st.srv[i] : NULL) ^ (uint64_t)i << 56);
+            }
+        uint32_t base;
+        TabCache::E *e = g_dsv_shadow ? NULL : g_tab_bound.find(h);
+        uint32_t stamp = g_tab_epoch;
+        if (e && e->epoch == stamp && !texlog) { base = e->base; g_tab_n[1][0]++; }
+        else {
+            SrvBind o[N_SRV];
+            bool live = g_dsv_shadow;
+            const TabWatch tw;
+            uint64_t k = 0x7461626c65737232ull;
+            for (int w = 0; w < 2; w++)
+                for (uint64_t m = sh->srv_mask[w]; m; m &= m - 1) {
+                    const UINT i = w * 64 + (UINT)__builtin_ctzll(m);
+                    GxView *v = i < nsrv ? st.srv[i] : NULL;
+                    if (texlog) { tex_log("read through", v, sh->hash); if (!i) tex_log_quads(st); }
+                    srv_bind(l, v, o[i]);
+                    live = live || o[i].live;
+                    k = srv_bind_key(k, i, o[i]);
+                }
+            if ((e = g_tab_made.find(k))) { base = e->base; g_tab_n[1][1]++; }
+            else {
+                base = gv_alloc(sh->srv_used < N_SRV ? sh->srv_used : N_SRV);
+                for (int w = 0; w < 2; w++)
+                    for (uint64_t m = sh->srv_mask[w]; m; m &= m - 1) {
+                        const UINT i = w * 64 + (UINT)__builtin_ctzll(m);
+                        D3D12_CPU_DESCRIPTOR_HANDLE dst = heap_cpu(G.gpu_view, G.inc_view, base + i);
+                        if (o[i].mk) l->MkSrv(o[i].r, &o[i].d, dst); else l->CopyDesc(dst, o[i].src);
+                    }
+                g_tab_made.put(k, base, 0);
+                g_tab_n[1][2]++;
+            }
+            const uint32_t now = tw.epoch;
+            if (!tw.still()) live = true;         // (the next draw with these makes sure, and keeps it)
+            if (!live) g_tab_bound.put(h, base, now);
+            keeps = !live;
+            stamp = now;
+        }
+        st.last_srv = {keeps && !texlog && !g_dsv_shadow ? sh : NULL, st.srv_rev, stamp, gen, base};
+        gfx_table(l, s * 3 + RS_SRV, heap_gpu(G.gpu_view, G.inc_view, base));
+    }
+    prof_end(PB_SRV, pt);
+    PROF(PB_SAMP);
+    if (sh->samp_mask) gfx_table(l, s * 3 + RS_SAMP, heap_gpu(G.gpu_samp, G.inc_samp, stage_samplers(st)));
+}
+static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base, GxView **uavs,
+                         const uint32_t *ud = NULL, const uint32_t *uav_off = NULL) {
+    // constant buffers
+    UINT nwrite = st.shader ? (st.shader->srv_used < N_SRV ? st.shader->srv_used : N_SRV) : N_SRV;
+    if (!G.tier3) nwrite = N_SRV;
+    uint32_t base = gv_alloc(compute || !G.tier3 ? N_CBV + N_SRV + (compute ? N_UAV : 0) : N_CBV + nwrite);
+    uint64_t pt = prof_begin();
+    if (TS.on) table_stats(st, compute ? 5 : (int)(root_base / 3));
+    cb_log(st);
+    if (g_prof_on > 1 && st.shader) {
+        int sg = compute ? 5 : (int)(root_base / 3);
+        for (UINT i = 0; i < N_CBV; i++) if (st.shader->cb_vec4[i]) g_cb_slot_use[sg][i]++;
+        g_cb_tables[sg]++;
+    }
+    for (uint32_t cbm = G.tier3 && st.shader ? st.shader->cb_mask | (compute && ud ? 1u << 13 : 0u) : (1u << N_CBV) - 1; cbm; cbm &= cbm - 1) {
+        const UINT i = (UINT)__builtin_ctz(cbm);   // (the others are not read: left unwritten)
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = heap_cpu(G.gpu_view, G.inc_view, base + i);
+        CbBind o;
+        if (cb_bind(l, st, i, compute, compute ? 5 : (int)(root_base / 3), ud, o)) l->MkCbv(&o.cd, dst);
+        else l->CopyDesc(dst, G.null_cbv);
+    }
+    // shader resources: only the slots the shader declares get a descriptor (the rest of the table is never read; resource
+    // binding tier 3 lets it stay unwritten) - writing all 128 for every stage of every draw was most of a frame's CPU time
+    prof_end(PB_CBV, pt);
+    pt = prof_begin();
+    UINT nsrv = st.srv_count < N_SRV ? st.srv_count : N_SRV;
+    const bool texlog = tex_log_on();
+    const bool declared = G.tier3 && st.shader;
+    for (int w = 0; w < 2; w++)
+    for (uint64_t sm = declared ? st.shader->srv_mask[w] : ~0ull; sm; sm &= sm - 1) {
+        const UINT i = w * 64 + (UINT)__builtin_ctzll(sm);
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = heap_cpu(G.gpu_view, G.inc_view, base + N_CBV + i);
+        GxView *v = i < nsrv ? st.srv[i] : NULL;
+        if (texlog) { tex_log("read through", v, st.shader ? st.shader->hash : 0); if (!i) tex_log_quads(st); }
+        SrvBind o;
+        srv_bind(l, v, o);
+        if (o.mk) l->MkSrv(o.r, &o.d, dst); else l->CopyDesc(dst, o.src);
     }
     prof_end(PB_SRV, pt);
     if (compute) {
@@ -3214,11 +3778,25 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
             } else l->CopyDesc(dst, G.null_uav);
         }
     }
-    // samplers: a cached table per combination (the stage's last one first: no hashing, no lookup)
     PROF(PB_SAMP);
+    const uint32_t sbase = stage_samplers(st);
+    if (compute) {
+        l->SetComputeRootDescriptorTable(0, heap_gpu(G.gpu_view, G.inc_view, base));
+        l->SetComputeRootDescriptorTable(1, heap_gpu(G.gpu_view, G.inc_view, base + N_CBV));
+        l->SetComputeRootDescriptorTable(2, heap_gpu(G.gpu_samp, G.inc_samp, sbase));
+        l->SetComputeRootDescriptorTable(3, heap_gpu(G.gpu_view, G.inc_view, base + N_CBV + N_SRV));
+    } else {
+        l->SetGraphicsRootDescriptorTable(root_base + RS_CBV, heap_gpu(G.gpu_view, G.inc_view, base));
+        l->SetGraphicsRootDescriptorTable(root_base + RS_SRV, heap_gpu(G.gpu_view, G.inc_view, base + N_CBV));
+        l->SetGraphicsRootDescriptorTable(root_base + RS_SAMP, heap_gpu(G.gpu_samp, G.inc_samp, sbase));
+    }
+}
+static uint32_t stage_samplers(StageState &st) {
+    // samplers: a cached table per combination (the stage's last one first: no hashing, no lookup)
     uint64_t key = 1469598103934665603ull;
     D3D12_CPU_DESCRIPTOR_HANDLE sh[N_SAMP];
     bool same_samp = st.last_samp_ok && st.last_samp_gen == G.samp_gen;
+    if (same_samp && st.last_samp_epoch == g_samp_epoch && !memcmp(st.samp, st.last_sp, sizeof st.samp)) return st.last_sbase;
     for (UINT i = 0; i < N_SAMP && same_samp; i++)                    // the same objects, their slots unchanged: the same table
         same_samp = st.samp[i] == st.last_sp[i] && (st.samp[i] ? st.samp[i]->samp_index : 0u) == st.last_si[i] && (!st.samp[i] || st.samp[i]->samp_index);
     if (!same_samp) {
@@ -3227,9 +3805,10 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
         for (UINT i = 0; i < N_SAMP; i++) { st.last_sp[i] = st.samp[i]; st.last_si[i] = st.samp[i] ? st.samp[i]->samp_index : 0u; }
     }
     uint32_t sbase;
+    st.last_samp_epoch = g_samp_epoch;
     if (same_samp) sbase = st.last_sbase;
     else {
-    for (UINT i = 0; i < N_SAMP; i++) key = fnv(key, &sh[i].ptr, 8);
+    for (UINT i = 0; i < N_SAMP; i++) key = kmix(key, sh[i].ptr);
     auto it = G.samp_tables.find(key);
     if (it != G.samp_tables.end()) sbase = it->second;
     else {
@@ -3246,16 +3825,7 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
     for (UINT i = 0; i < N_SAMP; i++) st.last_sh[i] = sh[i].ptr;
     st.last_sbase = sbase; st.last_samp_gen = G.samp_gen; st.last_samp_ok = true;
     }
-    if (compute) {
-        l->SetComputeRootDescriptorTable(0, heap_gpu(G.gpu_view, G.inc_view, base));
-        l->SetComputeRootDescriptorTable(1, heap_gpu(G.gpu_view, G.inc_view, base + N_CBV));
-        l->SetComputeRootDescriptorTable(2, heap_gpu(G.gpu_samp, G.inc_samp, sbase));
-        l->SetComputeRootDescriptorTable(3, heap_gpu(G.gpu_view, G.inc_view, base + N_CBV + N_SRV));
-    } else {
-        l->SetGraphicsRootDescriptorTable(root_base + RS_CBV, heap_gpu(G.gpu_view, G.inc_view, base));
-        l->SetGraphicsRootDescriptorTable(root_base + RS_SRV, heap_gpu(G.gpu_view, G.inc_view, base + N_CBV));
-        l->SetGraphicsRootDescriptorTable(root_base + RS_SAMP, heap_gpu(G.gpu_samp, G.inc_samp, sbase));
-    }
+    return sbase;
 }
 #include "gx_gpuprof.inl"
 // constant-buffer census (GUARDIANS_PROF): bytes copied by size class and stage, and how many of them repeat the
@@ -3734,11 +4304,22 @@ static void drop_status() {                       // the status thread
     }
     hlog("own: draws left out:%s", t.c_str());
 }
+// any per-draw diagnostic on (looked at once a frame: some arm themselves at a time given)
+static bool draw_diag() {
+    static uint64_t frame = ~0ull;
+    static bool on;
+    if (frame != G.frames) {
+        frame = G.frames;
+        on = bbox_on() || flare_diag_on() || light_diag_on() || fsl_on() || qt_on() || g_so_log || gp_on() || dump_capturing() || g_exp_mode_global > 0;
+    }
+    return on || dump_capturing();
+}
 static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UINT e) {
     if (!ctx_live(c)) return;
     if (!a || ((k == DK_INSTANCED || k == DK_INDEXED_INSTANCED) && !b)) return;      // nothing to draw
     std::lock_guard<std::mutex> lk(G.lock);
     PROF(PB_DRAW);
+    { static bool joined; if (!joined) { joined = true; smp_join('R'); } }
     RState *rs = ctx_rs(c);
     if (!rs->st[ST_VS].shader) return draw_dropped(__LINE__, rs, a);
     if (g_watch_on == 2) {   // GUARDIANS_WATCH_BUFFERS=all: vertex buffers drawn for the first time, per frame (bursts = objects switched on)
@@ -3798,6 +4379,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             next_s = t + 1;
         }
     }
+    if (G.draws_in_part >= PART_DRAWS) gfx_cut();
     gfx_reserve();
     DList *l = gfx_list();
     if (!l) return draw_dropped(__LINE__, rs, a);
@@ -3842,13 +4424,18 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     bool has_ds = rs->dsv && view_cpu(rs->dsv, &dsv);
     bool ds_ro = has_ds && (((const D3D11_DEPTH_STENCIL_VIEW_DESC *)rs->dsv->desc)->Flags & D3D11_DSV_READ_ONLY_DEPTH);
     g_dsv_shadow = false;
-    for (int s = 0; has_ds && !ds_ro && s < 5 && !g_dsv_shadow; s++)
-        for (UINT i = 0, ns = rs->st[s].shader ? (rs->st[s].srv_count < N_SRV ? rs->st[s].srv_count : N_SRV) : 0; i < ns; i++)
-            if (rs->st[s].srv[i] && rs->st[s].srv[i]->res == rs->dsv->res) { g_dsv_shadow = true; break; }
+    for (int s = 0; has_ds && !ds_ro && s < 5 && !g_dsv_shadow; s++) {
+        if (!rs->st[s].shader) continue;
+        for (int w = 0; w < 2 && !g_dsv_shadow; w++)
+            for (uint64_t m = G.tier3 ? rs->st[s].shader->srv_mask[w] : ~0ull; m; m &= m - 1) {
+                const GxView *v = rs->st[s].srv[w * 64 + __builtin_ctzll(m)];
+                if (v && v->res == rs->dsv->res) { g_dsv_shadow = true; break; }
+            }
+    }
     if (has_ds) {
         g_cur_dsv = rs->dsv->res->g;
         alias_sync(l, rs->dsv->res);
-        res_barrier(l, rs->dsv->res->g, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (!ds_ro || !(rs->dsv->res->g->state & D3D12_RESOURCE_STATE_DEPTH_READ)) res_barrier(l, rs->dsv->res->g, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         rs->dsv->res->g->gpu_written = true;
         if (!ds_ro) watch_write(rs->dsv->res, "a depth target", rs->st[ST_VS].shader ? rs->st[ST_VS].shader->hash : 0, rs->st[ST_PS].shader ? rs->st[ST_PS].shader->hash : 0);
         if (!ds_ro) alias_wrote(rs->dsv->res);
@@ -3905,7 +4492,8 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     bool so_this = !(rs->st[ST_GS].shader && rs->st[ST_GS].shader->so_hash) && dump_so_wanted(rs->st[ST_VS].shader ? rs->st[ST_VS].shader->hash : 0);
     g_so_on = so_this;
     uint64_t pt_pso = prof_begin();
-    ID3D12PipelineState *pso = gfx_pso(rs, ptype, rtf, nrt, dsf, samples);
+    bool pso_null_slot = false;
+    ID3D12PipelineState *pso = gfx_pso(rs, ptype, rtf, nrt, dsf, samples, &pso_null_slot);
     prof_end(PB_PSO, pt_pso);
     g_so_on = false;
     if (!pso) { __atomic_add_fetch(&g_draws_no_pso, 1, __ATOMIC_RELAXED); return draw_dropped(__LINE__, rs, a); }
@@ -3915,9 +4503,10 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
         EC.sref = ~0u;
         EC.topo = (D3D12_PRIMITIVE_TOPOLOGY)-1;
         EC.nrt = ~0u;
+        for (float &f : EC.bf) f = 1.0f;          // what a D3D12 list starts with (taken for 0, a draw with factor 0 got 1)
     }
     if (EC.root != G.rs_gfx) { l->SetGraphicsRootSignature(G.rs_gfx); EC.root = G.rs_gfx; }
-    for (int s = 0; s < 5; s++) if (rs->st[s].shader) stage_tables(l, rs->st[s], false, s * 3, NULL);
+    for (int s = 0; s < 5; s++) if (rs->st[s].shader) { if (G.tier3 && !cb_late_on()) stage_tables_gfx(l, rs->st[s], s); else stage_tables(l, rs->st[s], false, s * 3, NULL); }
     uint32_t uav_decl = 0;                        // the UAV slots the draw's shaders declare
     for (int s = 0; s < 5; s++) if (rs->st[s].shader) uav_decl |= rs->st[s].shader->uav_used;
     bool any_uav = false;
@@ -3929,7 +4518,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             for (UINT i = 0; i < N_UAV; i++)
                 G.d3d->CopyDescriptorsSimple(1, heap_cpu(G.gpu_view, G.inc_view, GV_FIXED + i), G.null_uav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
-        l->SetGraphicsRootDescriptorTable(15, heap_gpu(G.gpu_view, G.inc_view, GV_FIXED));
+        gfx_table(l, 15, heap_gpu(G.gpu_view, G.inc_view, GV_FIXED));
     } else {   // the graphics UAVs (u0-7, all stages): bound views, null views for the rest (an unset table is undefined)
         PROF(PB_GUAV);
         uint32_t ub = gv_alloc(N_UAV);
@@ -3952,7 +4541,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
                 l->CopyDesc(dst, src);
             } else l->CopyDesc(dst, G.null_uav);
         }
-        l->SetGraphicsRootDescriptorTable(15, heap_gpu(G.gpu_view, G.inc_view, ub));
+        gfx_table(l, 15, heap_gpu(G.gpu_view, G.inc_view, ub));
     }
     // written: DEPTH_WRITE (a copy for its shadow, or an earlier read-only draw, may have left it elsewhere); read-only:
     // DEPTH_WRITE or the sampled DEPTH_READ state the tables chose
@@ -4044,10 +4633,17 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             }
         }
     }
-    uint32_t per_inst = 0, step[16] = {};             // the slots with per-instance data, and their step rates
-    if (vknown && rs->layout)
-        for (const D3D11_INPUT_ELEMENT_DESC &el : rs->layout->elems)
-            if (el.InputSlot < 16 && el.InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA) { per_inst |= 1u << el.InputSlot; step[el.InputSlot] = el.InstanceDataStepRate; }
+    if (rs->layout && !rs->layout->summed) {
+        GxLayout *y = rs->layout;
+        for (const D3D11_INPUT_ELEMENT_DESC &el : y->elems) {
+            if (el.InputSlot >= 16) continue;
+            y->slots |= 1u << el.InputSlot;
+            if (el.InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA) { y->inst |= 1u << el.InputSlot; y->step[el.InputSlot] = el.InstanceDataStepRate; }
+        }
+        y->summed = true;
+    }
+    const uint32_t per_inst = vknown && rs->layout ? rs->layout->inst : 0;   // the slots with per-instance data, and their step rates
+    const uint32_t *step = rs->layout ? rs->layout->step : NULL;
     for (UINT i = 0; i < 16; i++) {
         if (!rs->vb[i]) continue;
         D3D12_GPU_VIRTUAL_ADDRESS va; uint64_t n;
@@ -4068,15 +4664,14 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     }
     if (nvb) l->IASetVertexBuffers(0, nvb, vbv);
     prof_end(PB_VBIB, pt_vb);
-    if (g_pso_null_slot.count(pso)) {             // inputs no layout element provided (gx_link.inl): an empty view reads 0
+    if (pso_null_slot) {                          // inputs no layout element provided (gx_link.inl): an empty view reads 0
         D3D12_VERTEX_BUFFER_VIEW z = {};
         l->IASetVertexBuffers(LINK_NULL_SLOT, 1, &z);
     }
     if (rs->layout) {                             // a slot the layout reads with nothing behind it: why
-        uint32_t want = 0;
-        for (const D3D11_INPUT_ELEMENT_DESC &e : rs->layout->elems) if (e.InputSlot < 16) want |= 1u << e.InputSlot;
-        for (UINT i = 0; i < 16; i++) {
-            if (!(want >> i & 1) || vbv[i].SizeInBytes) continue;
+        for (uint32_t want = rs->layout->slots; want; want &= want - 1) {
+            const UINT i = (UINT)__builtin_ctz(want);
+            if (vbv[i].SizeInBytes) continue;
             static volatile int32_t w;
             if (__atomic_add_fetch(&w, 1, __ATOMIC_RELAXED) <= 24) {
                 GxResource *r = rs->vb[i];
@@ -4183,8 +4778,9 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     if (EC.sref != rs->stencil_ref) { l->OMSetStencilRef(rs->stencil_ref); EC.sref = rs->stencil_ref; }
     if (EC.pso != pso) { l->SetPipelineState(pso); EC.pso = pso; }
     if (EC.topo != topo) { l->IASetPrimitiveTopology(topo); EC.topo = topo; }
-    int q = dump_draw_begin(l, rs, k, a, b, topo, nrt, rtf[0], dsf, nvb, vbv[0].SizeInBytes);
-    dump_bbox(rs, q, k, a, b, d);
+    const bool diag = draw_diag();
+    int q = diag ? dump_draw_begin(l, rs, k, a, b, topo, nrt, rtf[0], dsf, nvb, vbv[0].SizeInBytes) : -1;
+    if (diag) dump_bbox(rs, q, k, a, b, d);
     if (so_this) dump_so_begin(l, q);
     if (q >= 0 && rs->st[ST_PS].shader) {          // GUARDIANS_DUMP_SRV_PS=<hash prefix>: that pixel shader's 2D textures as it reads them
         static char want[24] = {1};
@@ -4397,16 +4993,18 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
                          rs->st[ST_PS].shader ? (unsigned long long)rs->st[ST_PS].shader->hash : 0ull);
         l->SetMarker(0, mk, (UINT)(n + 1) * 2);
     }
-    bool game_so = so_bind(l, rs, k, a, b);        // its geometry shader streams out into the SOSetTargets buffers (gx_so.inl)
+    bool game_so = rs->st[ST_GS].shader && so_bind(l, rs, k, a, b);   // its geometry shader streams out into the SOSetTargets buffers (gx_so.inl)
     if (g_so_log) {
         if (game_so && so_log_on()) hlog("own: so-draw f%llu kind %d a %u b %u c %u d %d e %u", (unsigned long long)G.frames, (int)k, a, b, cc, d, e);
         so_log_reads(rs, (int)k, a, b, cc, d, e);
     }
     bool predicated = oq_predicate_begin(l, rs->pred, rs->pred_value);   // under the game's SetPredication: skipped on the GPU (gx_query.inl)
-    flare_quad_note(rs, k, a, b);                  // (GUARDIANS_FLARE_DIAG)
-    light_test_note(rs, k, a, b);                  // (GUARDIANS_LIGHT_DIAG)
-    fsl_note(rs);                                 // (GUARDIANS_LUMA)
-    if (qt_on()) {
+    if (diag) {
+        flare_quad_note(rs, k, a, b);              // (GUARDIANS_FLARE_DIAG)
+        light_test_note(rs, k, a, b);              // (GUARDIANS_LIGHT_DIAG)
+        fsl_note(rs);                             // (GUARDIANS_LUMA)
+    }
+    if (diag && qt_on()) {
         const D3D11_DEPTH_STENCIL_DESC *z = rs->depth ? (const D3D11_DEPTH_STENCIL_DESC *)rs->depth->desc : NULL;
         const D3D11_RASTERIZER_DESC *rz = rs->raster ? (const D3D11_RASTERIZER_DESC *)rs->raster->desc : NULL;
         qt("D %llu pred %d v %d applied %d in-queries %zu VS %08x PS %08x dsv %p(fmt %u) rt %u | kind %d a %u b %u c %u d %d e %u | depth %d func %d write %d "
@@ -4466,6 +5064,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
         dump_shot(l, rs->dsv->res, w);
     }
     G.draws++;
+    G.draws_in_part++;
     if (++G.draws_in_list >= 2000) gfx_submit();
 }
 // DispatchIndirect: the three group counts at a byte offset of a buffer, read by the GPU (ExecuteIndirect)
@@ -5165,7 +5764,10 @@ static bool rd_present_copy(ID3D12Resource *bb) {
     at_frame_end();
     fw_frame_end();
     gfx_submit();
+    cp_wait(cp_flush());                          // (dw_present would wait for the copies next anyway)
+    geo_looked();
     G.frames++;
+    g_snap_frame.clear();
     {   // the last frame's draws (the host's input recordings tell menus, videos and play apart by them)
         static uint64_t draws_then;
         g_frame_draws = G.draws - draws_then;
