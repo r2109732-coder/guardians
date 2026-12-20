@@ -108,22 +108,24 @@ static volatile int64_t g_live[32], g_made[32];
 struct GxResource : GxObj {
     uint32_t dim;                       // D3D11_RESOURCE_DIMENSION: 1 buffer, 2 / 3 / 4 texture 1D / 2D / 3D
     D3D11_BUFFER_DESC bd;
+    struct GpuRes *g;                   // its D3D12 side (gx_render.inl)
+    uint64_t addr;                      // placement: title memory / ESRAM address (0 = our own memory)
+    struct AliasLast *alias;            // alias_sync: who wrote its memory last (NULL: not looked up, or nobody)
+    uint32_t alias_none, dsa_none;      // ... nobody as of that count of writers; alias_depth_srv: no, as of that count
+    uint32_t htile_value;               // htile_srv: 0 not looked at yet, 1 not an HTILE, else the value it reads as
+    uint32_t version;                   // Map / UpdateSubresource count (snapshot reuse within a command list)
+    float min_lod;                      // SetResourceMinLOD: its views sample no finer mip (the game's texture streaming)
     D3D11_TEXTURE1D_DESC t1;
     D3D11_TEXTURE2D_DESC t2;
     D3D11_TEXTURE3D_DESC t3;
-    uint64_t addr;                      // placement: title memory / ESRAM address (0 = our own memory)
     uint64_t planes[4];                 // placement renderable: the plane addresses the game gave
     uint32_t tile, pitch;               // placement tile mode / pitch as given
     uint8_t *cpu;                       // our memory for non-placement resources (Map, UpdateSubresource, initial data)
     size_t cpu_size;
     char name[48];
-    struct GpuRes *g;                   // its D3D12 side (gx_render.inl)
     bool is_swapchain;
-    uint32_t version;                   // Map / UpdateSubresource count (snapshot reuse within a command list)
     struct PreMake *pre;                // its D3D12 resource, being made ahead on a thread (gx_render.inl pm_*)
-    float min_lod;                      // SetResourceMinLOD: its views sample no finer mip (the game's texture streaming)
     uint64_t made_ra;                   // (diagnostic) where the game made it
-    uint32_t htile_value;               // htile_srv: 0 not looked at yet, 1 not an HTILE, else the value it reads as
     uint8_t watch;                      // (diagnostic, GUARDIANS_WATCH_BUFFERS) 1 watched, 2 drawn
     double made_t;                      // (diagnostic) when it was made (watched ones)
     bool own_shared;                    // draw-argument buffer: cpu is VirtualAlloc'd memory the GPU uses too (args_shared_on)
@@ -143,6 +145,8 @@ struct GxShader : GxObj {
     uint32_t cb_vec4[15];               // declared size of each constant buffer (16-byte units), 0 = not used
     uint32_t counter_uavs;              // UAV slots with imm_atomic_alloc / consume (the console's GDS counters)
     uint32_t srv_used;                  // highest shader-resource slot it declares + 1 (only those get descriptors per draw)
+    uint64_t srv_mask[2];               // the shader-resource slots it declares
+    uint32_t cb_mask, samp_mask;        // the constant buffers it declares (cb_vec4), the samplers
     uint32_t uav_used;                  // the UAV slots it declares (a mask): only those are bound, written and ordered
     uint8_t *orig;                      // the game's own bytecode, as given (the pipeline cache's recipes: gx_psocache.inl)
     uint32_t orig_len;
@@ -160,6 +164,8 @@ struct GxLayout : GxObj {
     std::vector<std::string> names;
     uint64_t hash;
     std::string made_sig;               // the input signature of the bytecode it was made with (for the log)
+    bool summed;                        // rd_draw: the input slots its elements read, those per instance, their step rates
+    uint32_t slots, inst, step[16];
 };
 struct GxState : GxObj {
     uint32_t slot;                      // device slot that made it (20 blend, 21 / 70 depth, 22 raster, 23 / 67 sampler)
@@ -321,9 +327,11 @@ static void res_gpu_free(struct GxResource *r);
 static void addr_index_remove(struct GxResource *r);   // the title-address index (after res_publish)
 static void pm_drop(struct GxResource *r);               // gx_render.inl: a resource made ahead and never used
 static void view_gpu_free(struct GxView *v);
+static uint32_t g_samp_epoch;
 static void obj_free(GxObj *o) {
     if (o->cls < 32) __atomic_sub_fetch(&g_live[o->cls], 1, __ATOMIC_RELAXED);
     Cls cls = (Cls)o->cls;
+    if (cls == C_STATE) __atomic_add_fetch(&g_samp_epoch, 1, __ATOMIC_RELAXED);
     if (cls == C_RESOURCE || cls == C_VIEW || cls == C_SHADER || cls == C_LAYOUT || cls == C_STATE || cls == C_QUERY) {
         o->vtbl = NULL; o->x28 = 0; o->x38 = 0;   // a pointer the game kept past this is not taken for an object
     }
@@ -950,12 +958,14 @@ static void shader_cb_sizes(GxShader *s) {
             if (!len) break;
             if (op == 0x59 && len >= 4 && p + 3 < total) {
                 uint32_t slot = t[p + 2], vec4 = t[p + 3];
-                if (slot < 15) s->cb_vec4[slot] = vec4 ? vec4 : 4096;
+                if (slot < 15) { s->cb_vec4[slot] = vec4 ? vec4 : 4096; s->cb_mask |= 1u << slot; }
             }
+            if (op == 0x5a && len >= 3 && p + 2 < total && t[p + 2] < 16) s->samp_mask |= 1u << t[p + 2];   // dcl_sampler
             // dcl_resource / dcl_resource_raw / dcl_resource_structured: operand {type t, 1D index} then the slot
             if ((op == 0x58 || op == 0xa1 || op == 0xa2) && len >= 3 && p + 2 < total) {
                 uint32_t slot = t[p + 2];
                 if (slot < 128 && slot + 1 > s->srv_used) s->srv_used = slot + 1;
+                if (slot < 128) s->srv_mask[slot >> 6] |= 1ull << (slot & 63);
             }
             // dcl_uav_typed / dcl_uav_raw / dcl_uav_structured: operand {type u, 1D index} then the slot
             if ((op == 0x9c || op == 0x9d || op == 0x9e) && len >= 3 && p + 2 < total) {
@@ -1582,6 +1592,7 @@ static void STDMETHODCALLTYPE ctx_set_resource_min_lod(GxContext *, GxResource *
     if (r->min_lod != lod && __atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 12)
         hlog("own: resource %p (dim %u, %ux%u, %u mips) min LOD %.2f -> %.2f", (void *)r, r->dim, r->dim == 3 ? r->t2.Width : 0u, r->dim == 3 ? r->t2.Height : 0u,
              r->dim == 3 ? r->t2.MipLevels : 0u, r->min_lod, lod);
+    if (r->min_lod != lod) tab_moved();
     r->min_lod = lod;
 }
 static void STDMETHODCALLTYPE ctx_set_srv_min_lod(GxContext *, GxView *v, FLOAT lod) {
@@ -1591,6 +1602,7 @@ static void STDMETHODCALLTYPE ctx_set_srv_min_lod(GxContext *, GxView *v, FLOAT 
     static volatile int32_t lg;
     if (v->min_lod != lod && __atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 12)
         hlog("own: view %p (kind %u) min LOD %.2f -> %.2f", (void *)v, v->kind, v->min_lod, lod);
+    if (v->min_lod != lod) tab_moved();
     v->min_lod = lod;
 }
 static void STDMETHODCALLTYPE ctx_update_subresource(GxContext *, GxResource *r, UINT sub, const D3D11_BOX *box, const void *src, UINT rowpitch, UINT depthpitch) {
@@ -1674,14 +1686,13 @@ static HRESULT STDMETHODCALLTYPE ctx_finish_command_list(GxContext *c, BOOL, voi
 template <int ST> static void STDMETHODCALLTYPE ctx_set_cbs(GxContext *c, UINT start, UINT n, GxResource *const *pp) {
     RState *rs = ctx_rs(c);
     for (UINT i = 0; i < n && start + i < N_CBV; i++) {
-        set_ref(rs->st[ST].cb[start + i], pp ? pp[i] : (GxResource *)NULL);
-        rs->st[ST].cb_off[start + i] = 0;
+        bind_cb(rs, ST, start + i, pp ? pp[i] : (GxResource *)NULL, 0, 0);
         if (dump_capturing()) hlog("own: dump ev method: stage %d cb%u = %p", ST, start + i, pp ? (void *)pp[i] : NULL);
-        rs->st[ST].cb_num[start + i] = 0;
     }
 }
 static void bind_srv(RState *rs, int st, UINT slot, GxView *v) {
     if (slot >= N_SRV) return;
+    if (rs->st[st].srv[slot] != v) rs->st[st].srv_rev++;
     set_ref(rs->st[st].srv[slot], v);
     if (v && slot + 1 > rs->st[st].srv_count) rs->st[st].srv_count = slot + 1;
 }
@@ -1991,6 +2002,10 @@ static PacketKind g_pk[64];
 static std::mutex g_pk_lock;
 static void packet_census(uint32_t h, uint32_t cls) {
     uint32_t pat = h & 0xfff00000u;
+    static uint32_t seen[1024];                   // (a lock per binding was most of this function's time)
+    uint32_t &s = seen[((pat >> 20) ^ cls * 73) & 1023], key = pat | cls;
+    if (__atomic_load_n(&s, __ATOMIC_RELAXED) == key) return;
+    __atomic_store_n(&s, key, __ATOMIC_RELAXED);
     std::lock_guard<std::mutex> l(g_pk_lock);
     for (auto &k : g_pk) {
         if (k.n && k.pattern == pat && k.cls == cls) { k.n++; return; }
@@ -2060,9 +2075,7 @@ static void fast_entries(GxContext *c, const uint8_t *p, const uint8_t *end) {
             } else if (o->vtbl == g_vt[VT_RESOURCE]) {
                 cls = 4;
                 if (slot + i < N_CBV) {
-                    set_ref(rs->st[st].cb[slot + i], (GxResource *)o);
-                    rs->st[st].cb_off[slot + i] = (UINT)off;
-                    rs->st[st].cb_num[slot + i] = 4096;
+                    bind_cb(rs, (int)st, slot + i, (GxResource *)o, (UINT)off, 4096);
                     if (dump_capturing()) hlog("own: dump ev packet 0x%08x: stage %u cb%u = %p at byte %llu", h, st, slot + i, (void *)o, (unsigned long long)off);
                 }
             }
@@ -2084,6 +2097,11 @@ static CeKind g_ce[128];
 static std::mutex g_ce_lock;
 static void ce_census(uint32_t stage, uint32_t rel, uint32_t cls) {
     uint32_t key_rel = cls == 1 ? 0x140 : cls == 4 ? 0 : rel;          // SRVs / constants: one line per area
+    static uint32_t seen[1024];
+    uint32_t key = 0x80000000u | stage << 24 | key_rel << 4 | cls;
+    uint32_t &s = seen[(key ^ key >> 9) & 1023];
+    if (__atomic_load_n(&s, __ATOMIC_RELAXED) == key) return;
+    __atomic_store_n(&s, key, __ATOMIC_RELAXED);
     std::lock_guard<std::mutex> l(g_ce_lock);
     for (auto &k : g_ce) {
         if (k.n && k.stage == stage && k.rel == key_rel && k.cls == cls) { k.n++; return; }
@@ -2150,9 +2168,7 @@ static void STDMETHODCALLTYPE ctx_set_fast_from_batch(GxContext *c, const uint8_
                 uint32_t slot = rel / 16;
                 uint64_t addr = *(const uint64_t *)pay;
                 if (rel < 0x140 && slot < N_CBV) {
-                    set_ref(rs->st[st].cb[slot], r);
-                    rs->st[st].cb_off[slot] = addr >= r->x20 ? (UINT)(addr - r->x20) : 0;
-                    rs->st[st].cb_num[slot] = 4096;
+                    bind_cb(rs, (int)st, slot, r, addr >= r->x20 ? (UINT)(addr - r->x20) : 0, 4096);
                     if (dump_capturing()) hlog("own: dump ev batch 0x%08x: stage %u cb%u = %p at byte %u", h, st, slot, (void *)r, rs->st[st].cb_off[slot]);
                 }
             }

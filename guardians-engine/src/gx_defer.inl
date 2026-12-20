@@ -19,6 +19,8 @@ struct CmdStream {
     std::vector<GxObj *> held;           // the objects its calls bind, held from its first run as a bundle (hold_list)
     bool holds = false;
     std::vector<Cmd> cmds;
+    std::vector<uint32_t> remaps;        // the inherited slots its remap calls read: kind << 16 | stage << 8 | slot
+    bool remaps_listed = false;
     std::vector<uint8_t> blob;
     // Map(WRITE_DISCARD / NO_OVERWRITE) on a deferred context: the bytes the list writes, in blocks of their own (the
     // list keeps them; replay copies each into the resource where the list unmapped it). D3D11 renames a discarded
@@ -250,8 +252,12 @@ static void replay(GxContext *imm, const CmdStream *s, int depth, bool bundle = 
             res_mark_dirty(r);
             continue;
         }
-        uint64_t a[7];
-        for (int i = 0; i < 7; i++) a[i] = (cmd.ptrs >> i & 1) ? (uint64_t)(s->blob.data() + cmd.a[i]) : cmd.a[i];
+        uint64_t at[7];
+        const uint64_t *a = cmd.a;
+        if (cmd.ptrs) {
+            for (int i = 0; i < 7; i++) at[i] = (cmd.ptrs >> i & 1) ? (uint64_t)(s->blob.data() + cmd.a[i]) : cmd.a[i];
+            a = at;
+        }
         g_replay_ra_now = cmd.ra;
         if (cmd.slot == 54) {                               // the float goes in a register of its own
             float depth; memcpy(&depth, &cmd.fbits, 4);
@@ -271,9 +277,7 @@ static void replay(GxContext *imm, const CmdStream *s, int depth, bool bundle = 
                 RState *rs = ctx_rs(imm);
                 if (cmd.slot == 160 && slot < N_SRV && islot < N_SRV) bind_srv(rs, (int)st, slot, in->srv[ist][islot]);
                 if (cmd.slot == 159 && slot < N_CBV && islot < N_CBV) {
-                    set_ref(rs->st[st].cb[slot], in->cb[ist][islot]);
-                    rs->st[st].cb_off[slot] = in->cb_off[ist][islot];
-                    rs->st[st].cb_num[slot] = in->cb_num[ist][islot];
+                    bind_cb(rs, (int)st, slot, in->cb[ist][islot], in->cb_off[ist][islot], in->cb_num[ist][islot]);
                 }
             }
             continue;
@@ -324,6 +328,7 @@ static void scalars_save(const RState *rs, BindScalars *b) {
     b->nsc = rs->nsc; memcpy(b->sc, rs->sc, sizeof(D3D12_RECT) * (rs->nsc < 16 ? rs->nsc : 16));
 }
 static void scalars_put(RState *rs, const BindScalars *b) {
+    binds_moved(rs);
     for (int s = 0; s < 6; s++) {
         memcpy(rs->st[s].cb_off, b->cb_off[s], sizeof b->cb_off[s]);
         memcpy(rs->st[s].cb_num, b->cb_num[s], sizeof b->cb_num[s]);
@@ -343,7 +348,7 @@ static void bundle_undo(std::vector<BindUndo> &log, size_t from) {
     for (size_t i = log.size(); i-- > from;) {
         GxObj *cur = *log[i].field;
         *log[i].field = log[i].was;
-        if (cur) obj_release(cur);
+        if (cur && log[i].counted) obj_release(cur);
     }
     log.resize(from);
 }
@@ -381,17 +386,29 @@ static void STDMETHODCALLTYPE ctx_execute_command_list(GxContext *c, GxCmdList *
         GxObj *more[] = {saved.layout, saved.ib, saved.dsv, saved.blend, saved.depth, saved.raster};
         for (auto *x : more) if (x) obj_addref(x);
     }
+    static thread_local std::vector<Inherited *> *spare_in;         // (all zero again when they come back)
+    if (!spare_in) spare_in = new std::vector<Inherited *>();
     Inherited *in = NULL, *outer = g_inherited;
     if (((const CmdStream *)l->stream)->has_remap && c->rs) {
-        in = new Inherited();
-        for (int st = 0; st < 6; st++) {
-            const StageState &ss = c->rs->st[st];
-            for (UINT i = 0; i < N_SRV; i++) if ((in->srv[st][i] = ss.srv[i])) obj_addref(ss.srv[i]);
-            for (UINT i = 0; i < N_CBV; i++) {
-                if ((in->cb[st][i] = ss.cb[i])) obj_addref(ss.cb[i]);
-                in->cb_off[st][i] = ss.cb_off[i];
-                in->cb_num[st][i] = ss.cb_num[i];
+        if (!spare_in->empty()) { in = spare_in->back(); spare_in->pop_back(); } else in = new Inherited();
+        CmdStream *cs = (CmdStream *)l->stream;
+        if (!cs->remaps_listed) {
+            for (const Cmd &cmd : cs->cmds) {
+                if (cmd.slot != 159 && cmd.slot != 160) continue;
+                UINT ist = (UINT)cmd.a[2], islot = (UINT)cmd.a[3];
+                if (ist < 6 && islot < (cmd.slot == 160 ? N_SRV : N_CBV)) cs->remaps.push_back((cmd.slot == 160 ? 1u << 16 : 0u) | ist << 8 | islot);
             }
+            std::sort(cs->remaps.begin(), cs->remaps.end());
+            cs->remaps.erase(std::unique(cs->remaps.begin(), cs->remaps.end()), cs->remaps.end());
+            cs->remaps_listed = true;
+        }
+        for (uint32_t m : cs->remaps) {
+            const UINT st = m >> 8 & 0xff, i = m & 0xff;
+            const StageState &ss = c->rs->st[st];
+            if (m >> 16) { if ((in->srv[st][i] = ss.srv[i])) obj_addref(ss.srv[i]); continue; }
+            if ((in->cb[st][i] = ss.cb[i])) obj_addref(ss.cb[i]);
+            in->cb_off[st][i] = ss.cb_off[i];
+            in->cb_num[st][i] = ss.cb_num[i];
         }
         g_inherited = in;
     }
@@ -420,7 +437,10 @@ static void STDMETHODCALLTYPE ctx_execute_command_list(GxContext *c, GxCmdList *
     bool hold = !c->deferred && !str->holds && ((l->flags & DEFERRED_BUNDLE) || l->runs > 1);
     g_hold = hold ? &seen : NULL;
     g_list_now = l;
+    const bool outer_held = g_bind_held;
+    g_bind_held = undo && str->holds;
     replay(c, str, depth, (l->flags & DEFERRED_BUNDLE) != 0);
+    g_bind_held = outer_held;
     g_hold = outer_hold;
     g_list_now = outer_list;
     if (hold) hold_list(str, seen);
@@ -435,14 +455,16 @@ static void STDMETHODCALLTYPE ctx_execute_command_list(GxContext *c, GxCmdList *
     if (!c->deferred) bind_note(3, l, 0, ((const CmdStream *)l->stream)->cmds.size(), (uint32_t)depth);
     if (in) {
         g_inherited = outer;
-        for (int st = 0; st < 6; st++) {
-            for (UINT i = 0; i < N_SRV; i++) if (in->srv[st][i]) obj_release(in->srv[st][i]);
-            for (UINT i = 0; i < N_CBV; i++) if (in->cb[st][i]) obj_release(in->cb[st][i]);
+        for (uint32_t m : ((const CmdStream *)l->stream)->remaps) {
+            const UINT st = m >> 8 & 0xff, i = m & 0xff;
+            if (m >> 16) { if (in->srv[st][i]) obj_release(in->srv[st][i]); in->srv[st][i] = NULL; }
+            else { if (in->cb[st][i]) obj_release(in->cb[st][i]); in->cb[st][i] = NULL; }
         }
-        delete in;
+        spare_in->push_back(in);
     }
     if (keep) {
         RState *rs = c->rs;
+        binds_moved(rs);
         for (int s = 0; s < 6; s++) {
             set_ref(rs->st[s].shader, saved.st[s].shader);
             for (UINT i = 0; i < N_CBV; i++) { set_ref(rs->st[s].cb[i], saved.st[s].cb[i]); rs->st[s].cb_off[i] = saved.st[s].cb_off[i]; rs->st[s].cb_num[i] = saved.st[s].cb_num[i]; }
