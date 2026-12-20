@@ -735,6 +735,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     Image *game = load_image(narrow(g_exe));               // by its file name, whatever the player named it
     if (!game) { hlog("the game could not be loaded"); return 1; }
     game_log_start(game);
+    layout_prompts_start(game);
     binder_summary();
     cxx_runtimes_know_our_images();
     winrt_coll_selftest();

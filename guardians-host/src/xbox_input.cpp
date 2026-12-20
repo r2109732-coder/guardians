@@ -619,6 +619,8 @@ static bool layout_game_ok() {
     return ok == 1;
 }
 static int layout_move(int b) { return b == 15 ? 9 : b == 9 ? 11 : b == 11 ? 15 : b; }   // RB -> RS click -> B -> RB
+// the actions the Infinite layout moves: melee, equipment, crouch, ground pound, the Mantis's melee and crouch
+static bool layout_moves(int action) { return action == 3 || action == 4 || action == 7 || action == 9 || action == 44 || action == 45; }
 // a game action's controller button under the layout in use (XInput bits): the keyboard's keys follow it
 uint16_t layout_xinput_button(uint16_t b) {
     if (controller_layout() != 1 || !layout_game_ok()) return b;
@@ -653,10 +655,8 @@ static void layout_tick() {
             }
             memcpy(game_map[c], cur, sizeof cur);
             int moved = 0;
-            auto moves = [](int i) { return i == 3 || i == 4 || i == 7 || i == 9 || i == 44 || i == 45; };   // melee, equipment, crouch,
-                                                                                         // ground pound, Mantis melee and crouch
             for (int i = 0; i < 47; i++) {
-                ours[c][i] = moves(i) ? layout_move(cur[i]) : cur[i];
+                ours[c][i] = layout_moves(i) ? layout_move(cur[i]) : cur[i];
                 if (ours[c][i] != cur[i]) moved++;
             }
             memcpy(m, ours[c], sizeof cur);
@@ -670,6 +670,99 @@ static void layout_tick() {
             written[c] = false;
         }
     }
+}
+
+// ---- button prompts under the Halo Infinite layout
+// The game's prompts name actions ("Hold {controller_img: button_action_melee_attack} ..." in its strings) and draw the
+// button the player's preset gives that action, read from the preset's controller-mapping tag, not from the mapping
+// layout_tick rewrites: without this the prompts kept Halo 5's buttons. Two places turn an action into its button
+// picture: the HUD's (game+0xac3220: its token table gives the action, the 'cnmp' tag's 16-bit word at +0x18 + action * 2
+// the button, game+0xac2f50 the picture) and the menus' and text's (game+0xf3a630: the same, picture at game+0xf39ad0).
+// Both tables number actions as the mapping does (melee 3, equipment 4, crouch 7) and buttons too (9 right stick click,
+// 11 B, 15 RB). At the call that turns the button into a picture the action is still in eax: that call goes through a
+// stub that hands the action to ours, which moves the button as layout_tick moves the mapping while the Infinite
+// layout is on and passes it through unchanged otherwise. The stubs sit in the unused end of the game's code section
+// (game+0x2a1f800: past .text's VirtualSize 0x2a1e28e, so zero and executable as the loader maps it), within a call's
+// reach. Only for the build of the game these addresses belong to; each place's bytes are checked before it is changed.
+static const char *const k_button_names[16] = {"LT", "RT", "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Menu", "View",
+    "the left stick click", "the right stick click", "A", "B", "X", "Y", "LB", "RB"};
+static int prompt_button(int b, int action, int where) {
+    static volatile LONG asked[2][48];
+    if (test_mode() && action >= 0 && action < 48 && !InterlockedExchange(&asked[where][action], 1))   // which prompts a test meets
+        hlog("input: (test) the game asks for the %s prompt picture of %s (button %d)", where ? "menu" : "HUD",
+             action < 47 ? k_map_names[action] : "an unknown action", b);
+    if (controller_layout() != 1 || !layout_moves(action)) return b;
+    int m = layout_move(b);
+    static volatile LONG seen[2][47];
+    if (m != b && !InterlockedExchange(&seen[where][action], 1))
+        hlog("input: the %s prompt for %s shows %s instead of %s (Halo Infinite layout)", where ? "menu" : "HUD", k_map_names[action],
+             m >= 0 && m < 16 ? k_button_names[m] : "?", b >= 0 && b < 16 ? k_button_names[b] : "?");
+    return m;
+}
+typedef void *(*hud_picture_t)(void *helper, void *out, int button);
+typedef void *(*menu_picture_t)(void *out, int button);
+// (test runs, GUARDIANS_PROMPT_CHECK=1) at the HUD's first prompt: the game's own lookup (game+0xac3220: a token's action,
+// its button, the picture) asked for some tokens, and the picture it gives matched against each button's
+static void prompt_check(void *helper) {
+    typedef void *(*hud_token_t)(void *helper, int *out, const char *token, int user);
+    int pics[16];
+    for (int b = 0; b < 16; b++) { pics[b] = -1; ((hud_picture_t)(uintptr_t)0x140ac2f50ull)(helper, &pics[b], b); }
+    static const char *const tokens[5] = {"button_action_jump", "button_action_melee_attack", "button_action_crouch",
+                                          "button_action_equipment", "button_action_throw_grenade"};
+    for (const char *t : tokens) {
+        int pic = -1;
+        ((hud_token_t)(uintptr_t)0x140ac3220ull)(helper, &pic, t, 0);
+        int b = -1;
+        for (int i = 0; i < 16 && b < 0; i++) if (pics[i] == pic && pic != -1) b = i;
+        hlog("input: (test) the HUD's picture for {controller_img: %s} is %s's (picture %#x; layout %s)", t, b >= 0 ? k_button_names[b] : "no button",
+             pic, controller_layout() ? "Halo Infinite" : "Halo 5");
+    }
+}
+static void *prompt_hud(void *helper, void *out, int button, int action) {
+    static volatile LONG checked;
+    static int want = -1;
+    if (want < 0) { wchar_t v[8]; want = test_mode() && GetEnvironmentVariableW(L"GUARDIANS_PROMPT_CHECK", v, 8) && v[0] == L'1'; }
+    if (want && !InterlockedExchange(&checked, 1)) prompt_check(helper);
+    return ((hud_picture_t)(uintptr_t)0x140ac2f50ull)(helper, out, prompt_button(button, action, 0));
+}
+static void *prompt_menu(void *out, int button, int action) {
+    return ((menu_picture_t)(uintptr_t)0x140f39ad0ull)(out, prompt_button(button, action, 1));
+}
+void layout_prompts_start(Image *game) {
+    if (!game || (uint64_t)game->base != 0x140000000ull || game->size != 107188224) {
+        hlog("input: button prompts keep the game's buttons: not the build of the game the layout option is for");
+        return;
+    }
+    // the instructions up to and including each call (movsxd rcx, eax; the button from the tag; the call)
+    static const uint8_t hud_code[20] = {0x48, 0x63, 0xc8, 0x48, 0x8b, 0xd6, 0x44, 0x0f, 0xbf, 0x44, 0x4f, 0x18, 0x48, 0x8b, 0xcd,
+                                         0xe8, 0x38, 0xfc, 0xff, 0xff};
+    static const uint8_t menu_code[16] = {0x48, 0x63, 0xc8, 0x0f, 0xbf, 0x54, 0x4e, 0x18, 0x48, 0x8b, 0xcf, 0xe8, 0xc2, 0xf3, 0xff, 0xff};
+    uint8_t *hud = (uint8_t *)0x140ac3304ull, *menu = (uint8_t *)0x140f3a6feull, *stubs = (uint8_t *)0x142a1f800ull;
+    bool zero = true;
+    for (int i = 0; i < 64; i++) zero = zero && !stubs[i];
+    if (memcmp(hud, hud_code, sizeof hud_code) || memcmp(menu, menu_code, sizeof menu_code) || !zero) {
+        hlog("input: button prompts keep the game's buttons: the game's code is not as expected");
+        return;
+    }
+    // mov r9d, eax (the HUD's call has three arguments) or mov r8d, eax (the menus' has two); mov rax, ours; jmp rax
+    uint8_t s[32] = {0x41, 0x89, 0xc1, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0, 0xcc,
+                     0x41, 0x89, 0xc0, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0, 0xcc};
+    uint64_t a = (uint64_t)(uintptr_t)&prompt_hud, b = (uint64_t)(uintptr_t)&prompt_menu;
+    memcpy(s + 5, &a, 8);
+    memcpy(s + 21, &b, 8);
+    DWORD old;
+    if (!VirtualProtect(stubs, sizeof s, PAGE_EXECUTE_READWRITE, &old)) { hlog("input: button prompts: VirtualProtect failed (%lu)", GetLastError()); return; }
+    memcpy(stubs, s, sizeof s);
+    VirtualProtect(stubs, sizeof s, old, &old);
+    struct { uint8_t *call, *stub; } sites[2] = {{hud + 15, stubs}, {menu + 11, stubs + 16}};
+    for (auto &x : sites) {
+        int32_t rel = (int32_t)((int64_t)(uintptr_t)x.stub - (int64_t)(uintptr_t)(x.call + 5));
+        if (!VirtualProtect(x.call, 5, PAGE_EXECUTE_READWRITE, &old)) { hlog("input: button prompts: VirtualProtect failed (%lu)", GetLastError()); return; }
+        memcpy(x.call + 1, &rel, 4);
+        VirtualProtect(x.call, 5, old, &old);
+    }
+    FlushInstructionCache(GetCurrentProcess(), (void *)0x140000000ull, 0x2a20000);
+    hlog("input: button prompts follow the controller layout (the HUD's and the menus' button pictures)");
 }
 
 // ---- objects
