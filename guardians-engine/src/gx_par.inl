@@ -1289,9 +1289,9 @@ static PW *pw_new() {
 static bool par_on() {
     if (P.n >= 0) return P.n > 0;
     char v[8];
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    const int hw = (int)si.dwNumberOfProcessors;
+    DWORD_PTR mine = 0, all = 0;                  // the logical processors this process may use
+    int hw = GetProcessAffinityMask(GetCurrentProcess(), &mine, &all) ? __builtin_popcountll((uint64_t)mine) : 0;
+    if (hw <= 0) { SYSTEM_INFO si; GetSystemInfo(&si); hw = (int)si.dwNumberOfProcessors; }
     int n = env_get("GUARDIANS_DRAW_THREADS", v, sizeof v) ? atoi(v) : hw >= 24 ? 4 : hw >= 16 ? 3 : hw >= 12 ? 2 : 0;
     if (n > 8) n = 8;
     if (env_get("GUARDIANS_CHUNK_DRAWS", v, sizeof v) && atoi(v) > 0) P.chunk_draws = (uint32_t)atoi(v);
@@ -1309,7 +1309,7 @@ static bool par_on() {
     P.nw = n + 1;
     __atomic_store_n(&P.n, n, __ATOMIC_SEQ_CST);
     for (int i = 0; i < n; i++) { HANDLE h = CreateThread(NULL, 0, pw_thread, P.w[i], 0, NULL); if (h) CloseHandle(h); }
-    hlog("own: bundles recorded by %d drawing threads", n);
+    hlog("own: bundles recorded by %d drawing threads (%d logical processors)", n, hw);
     return true;
 }
 // the test and capture switches look at every draw in order: while one is on, so do we
