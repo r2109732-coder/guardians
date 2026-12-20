@@ -90,6 +90,8 @@ int controller_layout();
 void set_controller_layout(int v);
 uint16_t layout_xinput_button(uint16_t b);       // a game action's XInput button under the layout in use
 void game_log_start(Image *game);                // game_log.cpp: the game's own log in ours (GUARDIANS_GAME_LOG=0: off)
+// launcher.cpp: a window of ours in front of the others, where Windows would leave it behind (what: for the log)
+bool bring_to_front(HWND h, const char *what);
 // launcher.cpp: the menu over the game (Resume, the settings, Controls, Quit)
 void menu_open_in_game();
 bool menu_is_open();
