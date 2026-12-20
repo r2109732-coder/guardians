@@ -21,6 +21,44 @@
 void set_setting(const wchar_t *section, const wchar_t *key, const std::wstring &value);   // host.cpp
 void reread_settings();                                                                       // host.cpp
 
+// Windows lets a program bring its window in front only in some cases - among them, when the program in front started it.
+// Started from Steam, the start screen and then the game opened behind the window in front: Steam's own process starts the
+// game, not the window the player clicked in. The start screen also reads the controller only while it is in front, so
+// nothing answered until it was clicked. So: SetForegroundWindow; if Windows refuses, again with this thread's input joined
+// to the window in front (AttachThreadInput); if it still refuses, an Alt press and release first (after one Windows lets any
+// program bring its window in front). Test runs (GUARDIANS_BACKGROUND=1) never come here.
+bool bring_to_front(HWND h, const char *what) {
+    if (!h) return false;
+    ShowWindow(h, IsIconic(h) ? SW_RESTORE : SW_SHOW);
+    int how = 0;
+    if (GetForegroundWindow() != h) {
+        how = 1;
+        SetForegroundWindow(h);
+    }
+    if (GetForegroundWindow() != h) {
+        how = 2;
+        HWND fg = GetForegroundWindow();
+        const DWORD them = fg ? GetWindowThreadProcessId(fg, NULL) : 0, me = GetCurrentThreadId();
+        const bool joined = them && them != me && AttachThreadInput(me, them, TRUE);
+        BringWindowToTop(h);
+        SetForegroundWindow(h);
+        if (joined) AttachThreadInput(me, them, FALSE);
+    }
+    if (GetForegroundWindow() != h) {
+        how = 3;
+        INPUT in[2] = {};
+        in[0].type = in[1].type = INPUT_KEYBOARD;
+        in[0].ki.wVk = in[1].ki.wVk = VK_MENU;
+        in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, in, sizeof(INPUT));
+        BringWindowToTop(h);
+        SetForegroundWindow(h);
+    }
+    const bool ok = GetForegroundWindow() == h;
+    static const char *const way[4] = {"already", "at once", "with the input of the window in front joined", "after an Alt press"};
+    hlog("window: %s %s (%s)", what, ok ? "in front" : "NOT in front: Windows refused", way[how]);
+    return ok;
+}
 namespace {
 
 const wchar_t *const TITLE = L"title-0d174c79";
@@ -754,7 +792,7 @@ DWORD WINAPI launcher_thread(void *param) {
                                 r.bottom - r.top, NULL, NULL, GetModuleHandleW(NULL), NULL);
     }
     make_fonts();
-    if (!test) SetForegroundWindow(S.wnd);
+    if (!test) bring_to_front(S.wnd, game ? "the menu" : "the start screen");
     S.mouse_moved = GetTickCount();
     const double opened = now_s();
     hlog("launcher: shown (%s); settings from data\\guardians.ini", in_game ? "over the game" : _wcsicmp(S.display.c_str(), L"windowed") ? "fullscreen" : "windowed");
@@ -774,7 +812,7 @@ DWORD WINAPI launcher_thread(void *param) {
     show_cursor(true);
     if (game) {
         if (S.result == 0) PostMessageW(game, WM_CLOSE, 0, 0);
-        else if (!test) SetForegroundWindow(game);
+        else if (!test) bring_to_front(game, "the game, after the menu");
     }
     DestroyWindow(S.wnd);
     S.wnd = NULL;
