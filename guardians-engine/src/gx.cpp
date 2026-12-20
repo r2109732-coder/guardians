@@ -128,6 +128,7 @@ struct GxResource : GxObj {
     uint64_t made_ra;                   // (diagnostic) where the game made it
     uint8_t watch;                      // (diagnostic, GUARDIANS_WATCH_BUFFERS) 1 watched, 2 drawn
     double made_t;                      // (diagnostic) when it was made (watched ones)
+    uint8_t prep;                       // batches of bundles have it made ready before they begin (gx_par.inl)
     bool own_shared;                    // draw-argument buffer: cpu is VirtualAlloc'd memory the GPU uses too (args_shared_on)
 };
 struct GxView : GxObj {
@@ -360,6 +361,8 @@ static void obj_free(GxObj *o) {
 // ctx_set_vbs under ctx_execute_command_list, 92-276 s into play) - or drew with whatever object had that memory by
 // then. Lists that run again and again (bundles) hold their objects themselves (gx_defer.inl: hold_list).
 // GUARDIANS_QUARANTINE=0: freed at once.
+static volatile int32_t g_par_active = -1;         // (GUARDIANS_DRAW_AB) how many drawing threads are in use now; -1: all
+static volatile bool g_par_batch;                  // bundles are with the drawing threads (or recorded, not yet in order: gx_par.inl)
 struct Grave { GxObj *o; uint64_t frame; double t; };
 static std::mutex g_grave_lock;
 static std::vector<Grave> g_grave;
@@ -376,7 +379,7 @@ static DWORD WINAPI grave_thread(void *) {
             std::lock_guard<std::mutex> g(g_grave_lock);
             size_t keep = 0;
             for (size_t i = 0; i < g_grave.size(); i++) {
-                if (f - g_grave[i].frame >= 16 || t - g_grave[i].t >= 1.0) due.push_back(g_grave[i]);
+                if (f - g_grave[i].frame >= 16 || (t - g_grave[i].t >= 1.0 && !g_par_batch)) due.push_back(g_grave[i]);
                 else g_grave[keep++] = g_grave[i];
             }
             g_grave.resize(keep);
@@ -1500,6 +1503,7 @@ static HRESULT STDMETHODCALLTYPE ctx_query_interface(GxContext *c, const GUID *r
     return E_NOINTERFACE;
 }
 static HRESULT STDMETHODCALLTYPE ctx_map(GxContext *, GxResource *r, UINT sub, UINT type, UINT flags, D3D11_MAPPED_SUBRESOURCE *m) {
+    par_settle();
     (void)type; (void)flags;
     if (!r || !m) return E_INVALIDARG;
     size_t off; UINT rp, dp;
@@ -1584,6 +1588,7 @@ static void min_lod_finer(GxResource *r, float from, float to) {
 }
 static void STDMETHODCALLTYPE ctx_set_resource_min_lod(GxContext *, GxResource *r, FLOAT lod) {
     if (!r || !(lod >= 0.0f) || lod > 16.0f) return;
+    if (r->min_lod != lod) par_settle();
     if (lod < r->min_lod) min_lod_finer(r, r->min_lod, lod);
     if (lod < r->min_lod) __atomic_add_fetch(&g_mlod_finer, 1, __ATOMIC_RELAXED);
     else if (lod > r->min_lod) __atomic_add_fetch(&g_mlod_coarser, 1, __ATOMIC_RELAXED);
@@ -1597,6 +1602,7 @@ static void STDMETHODCALLTYPE ctx_set_resource_min_lod(GxContext *, GxResource *
 }
 static void STDMETHODCALLTYPE ctx_set_srv_min_lod(GxContext *, GxView *v, FLOAT lod) {
     if (!v || !(lod >= 0.0f) || lod > 16.0f) return;
+    if (v->min_lod != lod) par_settle();
     if (lod != v->min_lod) __atomic_add_fetch(&g_mlod_views, 1, __ATOMIC_RELAXED);
     if (!min_lod_on()) return;
     static volatile int32_t lg;
@@ -1606,6 +1612,7 @@ static void STDMETHODCALLTYPE ctx_set_srv_min_lod(GxContext *, GxView *v, FLOAT 
     v->min_lod = lod;
 }
 static void STDMETHODCALLTYPE ctx_update_subresource(GxContext *, GxResource *r, UINT sub, const D3D11_BOX *box, const void *src, UINT rowpitch, UINT depthpitch) {
+    par_settle();
     if (!r || !src) return;
     if (dump_capturing()) hlog("own: dump ev update %p (dim %u, %u B) box %d", (void *)r, r->dim, r->dim == 1 ? r->bd.ByteWidth : 0u, box ? 1 : 0);
     size_t off; UINT rp, dp;
@@ -1716,7 +1723,7 @@ static uint64_t draw_site_now() {
     return ra >= 0x140000000ull && ra < 0x146639000ull ? ra - 0x140000000ull : ra;
 }
 template <int ST> static void STDMETHODCALLTYPE ctx_set_shader(GxContext *c, GxShader *s, void *, UINT) {
-    if (ST == ST_VS && !c->deferred)
+    if (ST == ST_VS && !c->deferred && !g_bind_free)
         bind_note(0, s, g_list_depth_now() ? g_replay_ra_now : (uint64_t)__builtin_return_address(0), s ? s->hash : 0, (uint32_t)g_list_depth_now());
     set_ref(ctx_rs(c)->st[ST].shader, s);
 }
@@ -1758,7 +1765,7 @@ static void bind_dump() {
     }
 }
 static void STDMETHODCALLTYPE ctx_set_layout(GxContext *c, GxLayout *l) {
-    if (!c->deferred) bind_note(1, l, g_list_depth_now() ? g_replay_ra_now : (uint64_t)__builtin_return_address(0), 0, (uint32_t)g_list_depth_now());
+    if (!c->deferred && !g_bind_free) bind_note(1, l, g_list_depth_now() ? g_replay_ra_now : (uint64_t)__builtin_return_address(0), 0, (uint32_t)g_list_depth_now());
     set_ref(ctx_rs(c)->layout, l);
 }
 static void STDMETHODCALLTYPE ctx_set_vbs(GxContext *c, UINT start, UINT n, GxResource *const *pp, const UINT *strides, const UINT *offs) {
@@ -1788,9 +1795,10 @@ static void STDMETHODCALLTYPE ctx_set_targets(GxContext *c, UINT n, GxView *cons
     RState *rs = ctx_rs(c);
     for (UINT i = 0; i < 8; i++) set_ref(rs->rtv[i], i < n && pp ? pp[i] : (GxView *)NULL);
     rs->nrtv = n > 8 ? 8 : n;
+    set_ref(rs->dsv, dsv);
+    if (g_bind_free) return;
     if (rs->rtv[0] && rs->rtv[0]->res && rs->rtv[0]->res->dim == 3) dump_size_seen(rs->rtv[0]->res->t2.Width, rs->rtv[0]->res->t2.Height);
     tex_log("drawn into through", rs->rtv[0], 0);
-    set_ref(rs->dsv, dsv);
     if (dump_capturing()) {                       // the frame dump: every render-target binding and where it came from
         char line[512], from[64];
         int m = snprintf(line, sizeof line, "own: dump ev targets on %p (list depth %d): %u:", (void *)c, g_list_depth_now(), n);
@@ -1966,6 +1974,7 @@ static void STDMETHODCALLTYPE ctx_write_gds(GxContext *c, uint64_t pipe, uint64_
 // the CPU when called: the title clears its exposure history this way at start-up (left as it was, the measurement
 // pass blended old garbage into the exposure: thousands and inf in its readback, a NaN result, a darker picture).
 static void STDMETHODCALLTYPE ctx_fill_memory(GxContext *c, uint8_t *dst, SIZE_T bytes, UINT value) {
+    par_settle();
     static volatile int32_t lg;
     bool ok = dst && bytes >= 4 && readable(dst, 1) && readable(dst + bytes - 1, 1);
     if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 16)
@@ -1975,6 +1984,7 @@ static void STDMETHODCALLTYPE ctx_fill_memory(GxContext *c, uint8_t *dst, SIZE_T
     addr_written((uint64_t)dst, bytes);
 }
 static void STDMETHODCALLTYPE ctx_copy_memory(GxContext *c, uint8_t *dst, const uint8_t *src, SIZE_T bytes) {
+    par_settle();
     static volatile int32_t lg;
     bool ok = dst && src && bytes && readable(dst, 1) && readable(dst + bytes - 1, 1) && readable(src, 1) && readable(src + bytes - 1, 1);
     if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 16)
@@ -2262,12 +2272,14 @@ static HRESULT STDMETHODCALLTYPE dma_lz_decompress(GxDma *m, void *dst, const vo
         if (n <= 8) hlog("own: LZDecompressMemory %p <- %p+%x failed (zlib %d)", dst, src, size, r);
         return S_OK;                    // as on the console: the status goes to the context, the destination stays
     }
+    par_settle();
     memcpy(dst, t_lz.data(), got);
     addr_written((uint64_t)dst, got);
     return S_OK;
 }
 static volatile int64_t g_dma_tex_copies;          // DMA CopyResource of textures done (dma_copy_resource)
 static void STDMETHODCALLTYPE dma_copy_resource(GxDma *m, GxResource *dst, GxResource *src) {
+    par_settle();
     __atomic_add_fetch(&m->copies, 1, __ATOMIC_RELAXED);
     if (dump_capturing()) hlog("own: dump ev DMA copy %p <- %p", (void *)dst, (void *)src);
     if (!dst || !src) return;
@@ -3017,6 +3029,21 @@ static void frame_time_note() {
     uint64_t now = (uint64_t)q.QuadPart;
     if (g_ft_last) {
         uint64_t us = (now - g_ft_last) * 1000000ull / (uint64_t)f.QuadPart;
+        static int every = -1;                    // GUARDIANS_FPS_LOG=<ms>: the frame rate and the draws a frame, that often
+        if (every < 0) { char v[16]; every = env_get("GUARDIANS_FPS_LOG", v, sizeof v) ? atoi(v) : 0; }
+        if (every > 0) {
+            static uint64_t t0, f0, d0, worst;
+            if (us > worst) worst = us;
+            const uint64_t ms = now * 1000 / (uint64_t)f.QuadPart;
+            if (!t0) { t0 = ms; f0 = G.frames; d0 = G.draws; }
+            if (ms - t0 >= (uint64_t)every && G.frames > f0) {
+                static int32_t mode = -1;
+                hlog("own: fps: %.1f (%.2f ms, worst %.1f), %.0f draws, threads %d%s", (G.frames - f0) * 1000.0 / (ms - t0), (double)(ms - t0) / (G.frames - f0), worst / 1000.0,
+                     (double)(G.draws - d0) / (G.frames - f0), (int)g_par_active, mode != g_par_active ? " (changed)" : "");
+                mode = g_par_active;
+                t0 = ms; f0 = G.frames; d0 = G.draws; worst = 0;
+            }
+        }
         g_ft_n++;
         if (us > 8400) g_ft_over++;
         if (us > 12000) g_ft_over12++;
@@ -3047,6 +3074,7 @@ static void present_frame(UINT sync) {
         if (!rd_present_clear(color)) { Sleep(16); return; }
     }
     dw_present(sync);
+    lc_frame();
     g_pr.frames++;
 }
 
@@ -3076,6 +3104,7 @@ static DWORD WINAPI status_thread(LPVOID) {
         qs_dump();
         oq_status();
         prof_log(G.frames - prof_frames);
+        par_status(G.frames - prof_frames);
         if (prof_on()) {
             static uint64_t ln, lo, l12, l20;
             hlog("own: prof frame times: %llu frames, %llu over 8.4 ms, %llu over 12 ms, %llu over 20 ms; longest %.1f ms",

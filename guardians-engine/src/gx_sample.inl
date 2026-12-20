@@ -5,7 +5,7 @@
 // (addr2line names them from a DLL built with -g1). The sections of GUARDIANS_PROF say how long a part took; this says
 // which instructions it was. Included by gx_render.inl after the workers.
 struct SmpThread { DWORD tid; char name; HANDLE h; uint64_t top; };
-static SmpThread g_smp_t[12];
+static SmpThread g_smp_t[20];
 static volatile int32_t g_smp_nt;
 static int g_smp_on = -1;
 static double g_smp_from, g_smp_len;
@@ -26,11 +26,11 @@ static DWORD WINAPI smp_thread(void *) {
     QueryPerformanceCounter(&q);
     int64_t next = q.QuadPart;
     const double end = now_s() + g_smp_len;
-    while (now_s() < end && out.size() + 16 < out.capacity()) {
+    while (now_s() < end && out.size() + 24 < out.capacity()) {
         next += f.QuadPart / 1000;
         do { YieldProcessor(); QueryPerformanceCounter(&q); } while (q.QuadPart < next);
         int n = g_smp_nt;
-        for (int i = 0; i < n && i < 12; i++) {
+        for (int i = 0; i < n && i < 20; i++) {
             SmpThread &t = g_smp_t[i];
             if (!t.h) {
                 t.h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, t.tid);
@@ -89,7 +89,7 @@ static void smp_join(char name) {
         g_smp_on = env_get("GUARDIANS_SAMPLE", v, sizeof v) && sscanf(v, "%lf:%lf", &g_smp_from, &g_smp_len) == 2;
         if (g_smp_on) { HANDLE h = CreateThread(NULL, 0, smp_thread, NULL, 0, NULL); if (h) CloseHandle(h); }
     }
-    if (!g_smp_on || g_smp_nt >= 12) return;
+    if (!g_smp_on || g_smp_nt >= 20) return;
     g_smp_t[g_smp_nt] = SmpThread{GetCurrentThreadId(), name, NULL, 0};
     __atomic_add_fetch(&g_smp_nt, 1, __ATOMIC_RELEASE);
 }

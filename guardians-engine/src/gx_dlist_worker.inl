@@ -193,7 +193,7 @@ static struct Copier {
     std::vector<std::vector<CopyJob> *> pool;
     std::vector<uint64_t> early;                  // batches done while one before them is not
     std::vector<CopyJob> *cur = nullptr;          // the batch the game's thread is filling
-    uint64_t pushed = 0;                          // batches handed over (game's thread)
+    volatile uint64_t pushed = 0;                 // batches handed over
     volatile uint64_t finished = 0;               // every batch up to this number is done
     int on = -1;
 } CP;
@@ -256,25 +256,30 @@ static bool cp_threaded() {
     return CP.on > 0;
 }
 // the batch being filled to the copier; its number (0: nothing new)
-static uint64_t cp_flush() {
-    if (!CP.cur || CP.cur->empty()) return CP.pushed;
+static uint64_t cp_flush(std::vector<CopyJob> *&cur) {
+    if (!cur || cur->empty()) return __atomic_load_n(&CP.pushed, __ATOMIC_ACQUIRE);
+    uint64_t v;
     {
         std::lock_guard<std::mutex> g(CP.lock);
-        CP.q.push_back({++CP.pushed, CP.cur});
-        CP.cur = nullptr;
+        v = CP.pushed + 1;
+        __atomic_store_n(&CP.pushed, v, __ATOMIC_RELEASE);
+        CP.q.push_back({v, cur});
+        cur = nullptr;
     }
     CP.cv.notify_one();
-    return CP.pushed;
+    return v;
 }
-static void cp_add(uint8_t *d, const uint8_t *src, uint64_t n, uint64_t h) {
-    if (!CP.cur) {
+static uint64_t cp_flush() { return cp_flush(CP.cur); }
+static void cp_add(std::vector<CopyJob> *&cur, uint8_t *d, const uint8_t *src, uint64_t n, uint64_t h) {
+    if (!cur) {
         std::lock_guard<std::mutex> g(CP.lock);
-        if (!CP.pool.empty()) { CP.cur = CP.pool.back(); CP.pool.pop_back(); }
-        else CP.cur = new std::vector<CopyJob>();
+        if (!CP.pool.empty()) { cur = CP.pool.back(); CP.pool.pop_back(); }
+        else cur = new std::vector<CopyJob>();
     }
-    CP.cur->push_back({d, src, n, h});
-    if (CP.cur->size() >= 64) cp_flush();          // the copier starts on them while the game records more
+    cur->push_back({d, src, n, h});
+    if (cur->size() >= 64) cp_flush(cur);          // the copier starts on them while the game records more
 }
+static void cp_add(uint8_t *d, const uint8_t *src, uint64_t n, uint64_t h) { cp_add(CP.cur, d, src, n, h); }
 // until the copier has done batch `upto`
 static void cp_wait(uint64_t upto) {
     if (CP.finished >= upto) return;
@@ -282,7 +287,7 @@ static void cp_wait(uint64_t upto) {
     CP.done.wait(g, [upto] { return CP.finished >= upto; });
 }
 struct DWork {
-    DList *d;                                     // a part (NULL: a present)
+    std::vector<DList *> ds;                      // the parts that make up one D3D12 list, in order (none: a present)
     uint64_t fence;                               // its submission's value
     bool last;                                    // the submission's last part: executed and signaled with it
     UINT sync;
@@ -339,7 +344,7 @@ static DPair *dw_play(DWork *w) {
     DPair *p = dw_pair();
     if (!p->l) return p;
     uint64_t t0 = prof_begin();
-    dl_play(w->d, p->l, w->presents);
+    for (const DList *d : w->ds) dl_play(d, p->l, w->presents);
     p->closed = p->l->Close();
     prof_end(PB_W_PLAY, t0);
     if (FAILED(p->closed)) {                      // (a call D3D12 refused while recording: the list does nothing)
@@ -409,7 +414,7 @@ static void dw_execute(std::vector<DWork *> &parts) {
     G.q->Signal(G.fence, v);
     prof_end(PB_W_EXEC, t0);
     std::lock_guard<std::mutex> g(DW.lock);
-    for (DWork *w : parts) { w->p->fence = v; DW.pool.push_back(w->d); delete w; }
+    for (DWork *w : parts) { w->p->fence = v; for (DList *d : w->ds) DW.pool.push_back(d); delete w; }
     parts.clear();
     DW.signaled = v;
 }
@@ -442,12 +447,12 @@ static DWORD WINAPI dw_thread(void *) {
         DWork *w;
         {
             std::unique_lock<std::mutex> g(DW.lock);
-            DW.ready.wait(g, [] { return !DW.order.empty() && (!DW.order.front()->d || DW.order.front()->p); });
+            DW.ready.wait(g, [] { return !DW.order.empty() && (DW.order.front()->ds.empty() || DW.order.front()->p); });
             w = DW.order.front();
             DW.order.pop_front();
             DW.busy = true;
         }
-        bool present = !w->d;
+        bool present = w->ds.empty();
         if (present) {
             uint64_t t0 = prof_begin();
             pw_present(w->sync);
@@ -490,9 +495,19 @@ static bool dw_threaded() {
     return DW.mode > 0;
 }
 // a part of a submission (value v) to the players; last: the submission ends with it
-static void dw_push(DList *d, uint64_t v, bool last) {
+// draws: how many are in it. Small parts (what a drawing thread left, a few draws of the game's thread between them) wait
+// for more and share one D3D12 list: every part sets all the state it needs itself.
+static std::vector<DList *> g_out;
+static uint32_t g_out_draws;
+static const uint32_t LIST_DRAWS = 250;
+static void dw_push(DList *d, uint64_t v, bool last, uint32_t draws = 1u << 20) {
+    g_out.push_back(d);
+    g_out_draws += draws;
+    if (!last && g_out_draws < LIST_DRAWS) return;
     uint64_t copies = cp_flush();                 // the copies recorded into it: done before it is executed
-    DWork *w = new DWork{d, v, last, 0, copies, 0, NULL};
+    DWork *w = new DWork{{}, v, last, 0, copies, 0, NULL};
+    w->ds.swap(g_out);
+    g_out_draws = 0;
     if (!dw_threaded()) {
         static std::vector<DWork *> parts;
         if (last) cp_wait(copies);
@@ -513,7 +528,7 @@ static void dw_push(DList *d, uint64_t v, bool last) {
 static void dw_present(UINT sync) {
     cp_wait(cp_flush());                          // the frame's copies all made before the game writes the next frame's bytes
     if (!dw_threaded()) { pw_present(sync); return; }
-    DWork *w = new DWork{NULL, 0, false, sync, 0, 0, NULL};
+    DWork *w = new DWork{{}, 0, false, sync, 0, 0, NULL};
     std::unique_lock<std::mutex> g(DW.lock);
     DW.presents++;
     DW.queued++;
