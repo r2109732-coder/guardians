@@ -197,6 +197,8 @@ static bool light_diag_on();
 static void light_test_read(const GxQuery *q, uint64_t v);
 static void rd_query_begin(GxContext *c, GxQuery *q) {
     if (!q || !oq_kind(q) || !ctx_live(c) || !oq_gpu(q)) return;
+    const ParStop stop;
+    lc_break(4);
     std::lock_guard<std::mutex> lk(G.lock);
     if (!oq_init()) return;
     if (q->oq_slot < 0) {
@@ -239,6 +241,8 @@ static void rd_query_begin(GxContext *c, GxQuery *q) {
 }
 static void rd_query_end(GxContext *c, GxQuery *q) {
     if (!q || !oq_kind(q) || !ctx_live(c) || !oq_gpu(q)) return;
+    const ParStop stop;
+    lc_break(5);
     std::lock_guard<std::mutex> lk(G.lock);
     if (!OQ.heap || q->oq_slot < 0) return;
     bool same = q->oq_active && q->oq_list == G.list_gen && G.open;

@@ -73,6 +73,7 @@ struct GpuRes {
     uint32_t moved_gen = 0;                    // the command list its state last changed in
     int32_t cpu_len_faults = 0;
     size_t chk_lo = 0, chk_hi = 0;
+    volatile char mx = 0;                      // the drawing threads look at its pages one at a time (gx_par.inl)
     uint64_t sync_tag = 0, sync_need = 0;      // srv_bind: the list and epoch it was last looked at whole, and for how many bytes
     struct UntileJob *ujob = nullptr;          // being untiled by the workers (gx_untile.inl)
     uint64_t alias_epoch = 0;                  // alias_sync: the newest write over its memory that its contents have
@@ -162,7 +163,9 @@ struct Gfx {
     uint32_t samp_gen;                                    // bumped when the sampler tables start again
     uint32_t list_gen;                                    // bumped when a command list opens
     uint32_t gs_next, gs_cap;
-    // upload ring
+    uint64_t gs_resets;                           // the sampler heap in use filled up: on to the other one
+    ID3D12DescriptorHeap *gpu_samp_alt;           // the other one
+    uint64_t gs_other_done;                       // the last submission that used it    // upload ring
     ID3D12Resource *ring;
     uint8_t *ring_cpu;
     D3D12_GPU_VIRTUAL_ADDRESS ring_gpu;
@@ -198,13 +201,29 @@ static inline void tab_moved() { __atomic_add_fetch(&g_tab_epoch, 1, __ATOMIC_RE
 // ... by the render thread itself (under G.lock), counted: making a table moves the epoch too (barriers, uploads), and a move
 // by another thread in the meantime (memory marked changed) must not be taken for one of those (TabWatch)
 static uint32_t g_tab_own;
-static inline void tab_moved_here() { g_tab_own++; tab_moved(); }
+// Moved on when something that was ready for a draw stops being so: a resource leaves a state draws use it in, or gets another
+// GPU side. What the drawing threads recorded ahead of their turn is good while this stands still (gx_par.inl).
+static volatile uint32_t g_spec_epoch = 1;
+static inline void tab_moved_here() { g_tab_own++; tab_moved(); __atomic_add_fetch(&g_spec_epoch, 1, __ATOMIC_RELEASE); }
+static inline void tab_moved_ready() { g_tab_own++; tab_moved(); }   // (something became ready: nobody counted on it before)
 struct TabWatch {
     uint32_t epoch = g_tab_epoch, own = g_tab_own;
     bool quiet() const { return g_tab_epoch - epoch == g_tab_own - own; }   // only our own moves since
     bool still() const { return g_tab_epoch == epoch; }                      // none at all
 };
 static void smp_join(char name);                   // gx_sample.inl
+// The drawing threads (gx_par.inl): the game's bundles recorded by several threads at once
+struct PW;
+static thread_local PW *t_pw;                      // the drawing thread's own state while it records ahead of its turn
+static void par_submitting();
+static void par_closed();
+static void par_forget(const struct GxResource *r);
+static void par_settle();                          // the same as ParStop for the game's drawing thread, nothing for others
+// An engine call that records or submits: waits until every bundle handed out is recorded, and keeps new ones back meanwhile
+struct ParStop { bool held = false; ParStop(); ~ParStop(); };
+// A change to what the drawing threads read (a dead resource freed): they pause between two draws meanwhile
+struct ParQuiet { bool mine = false; PW *self = NULL; ParQuiet(); ~ParQuiet(); };
+static void par_draw(PW &w, GxContext *c, int k, UINT a, UINT b, UINT cc, INT d, UINT e);
 #include "gx_dlist_worker.inl"
 #include "gx_sample.inl"
 static void pc_start();                           // gx_psocache.inl
@@ -310,7 +329,7 @@ static const UINT N_CBV = 15, N_SRV = 128, N_SAMP = 16, N_UAV = 8;   // D3D11 bi
 
 // the heaps' start addresses, kept (gfx_init): asking the heap for every descriptor was 5% of the render thread
 struct HeapBase { ID3D12DescriptorHeap *h; SIZE_T cpu; UINT64 gpu; };
-static HeapBase g_hb[6];                          // the shader-visible view heap first: nearly every call
+static HeapBase g_hb[7];                          // the shader-visible view heap first: nearly every call
 static inline D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu(ID3D12DescriptorHeap *h, UINT inc, uint32_t i) {
     for (const HeapBase &b : g_hb) if (b.h == h && b.cpu) return D3D12_CPU_DESCRIPTOR_HANDLE{b.cpu + (SIZE_T)i * inc};
     D3D12_CPU_DESCRIPTOR_HANDLE c = h->GetCPUDescriptorHandleForHeapStart();
@@ -443,7 +462,7 @@ static bool oq_counting();                        // gx_query.inl: a D3D12 query
 static const uint32_t PART_DRAWS = 400;
 static void gfx_cut() {
     if (!G.open || g_in_draw || !dw_threaded() || oq_counting()) return;
-    dw_push(G.list, G.submitted + 1, false);
+    dw_push(G.list, G.submitted + 1, false, G.draws_in_part);
     G.list = dl_get();
     G.draws_in_part = 0;
     EC.valid = false;
@@ -455,26 +474,67 @@ static void gfx_cut() {
 struct SnapCache {
     const uint32_t N;                             // (a frame of 27000 draws has more than 16000 vertex and index windows)
     explicit SnapCache(uint32_t n) : N(n) {}
-    struct E { uint64_t key; uint32_t off, gen; };     // (the ring is smaller than 4 GiB)
-    E *e = nullptr;
-    uint32_t gen = 1, used = 0;
-    void clear() { gen++; used = 0; if (!gen) { if (e) memset(e, 0, sizeof(E) * N); gen = 1; } }
-    bool find(uint64_t key, uint64_t *off) {
-        if (!e) return false;
+    // v: generation << 32 | ring offset (the ring is smaller than 4 GiB; ~0: being filled in). The drawing threads find and
+    // put at the same time; an entry does not change until clear(), which nobody else runs beside.
+    struct E { volatile uint64_t key, v; };
+    E *volatile e = nullptr;
+    uint32_t gen = 1;
+    volatile uint32_t used = 0;
+    void clear() { gen++; used = 0; if (!gen) { if (e) memset((void *)e, 0, sizeof(E) * N); gen = 1; } }
+    bool find(uint64_t key, uint64_t *off) const {
+        const E *t = e;
+        if (!t) return false;
         for (uint32_t i = (uint32_t)(key ^ (key >> 29)) & (N - 1), k = 0; k < 64; i = (i + 1) & (N - 1), k++) {
-            if (e[i].gen != gen) return false;
-            if (e[i].key == key) { *off = e[i].off; return true; }
+            const uint64_t v = __atomic_load_n(&t[i].v, __ATOMIC_ACQUIRE);
+            if ((uint32_t)(v >> 32) != gen) return false;
+            if ((uint32_t)v != ~0u && t[i].key == key) { *off = (uint32_t)v; return true; }
         }
         return false;
     }
     void put(uint64_t key, uint64_t off) {
-        if (!e) e = (E *)calloc(N, sizeof(E));
-        if (!e || used > N / 2) return;           // full enough: later copies are not reused (still correct)
-        for (uint32_t i = (uint32_t)(key ^ (key >> 29)) & (N - 1), k = 0; k < 64; i = (i + 1) & (N - 1), k++)
-            if (e[i].gen != gen || e[i].key == key) { e[i] = E{key, (uint32_t)off, gen}; used++; return; }
+        if (!e) {
+            E *n = (E *)calloc(N, sizeof(E)), *was = nullptr;
+            if (!__atomic_compare_exchange_n(&e, &was, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(n);
+        }
+        E *t = e;
+        if (!t || used > N / 2) return;           // full enough: later copies are not reused (still correct)
+        for (uint32_t i = (uint32_t)(key ^ (key >> 29)) & (N - 1), k = 0; k < 64; i = (i + 1) & (N - 1), k++) {
+            uint64_t v = __atomic_load_n(&t[i].v, __ATOMIC_ACQUIRE);
+            while ((uint32_t)(v >> 32) != gen) {
+                if (!__atomic_compare_exchange_n(&t[i].v, &v, (uint64_t)gen << 32 | 0xffffffffu, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+                t[i].key = key;
+                __atomic_store_n(&t[i].v, (uint64_t)gen << 32 | (uint32_t)off, __ATOMIC_RELEASE);
+                __atomic_add_fetch(&used, 1, __ATOMIC_RELAXED);
+                return;
+            }
+            if ((uint32_t)v != ~0u && t[i].key == key) return;   // (another thread put the same window)
+        }
     }
 };
-static SnapCache g_snap_cache(1 << 15);
+// GUARDIANS_PAR_CHECK=1 (test, slow): every batch of bundles is recorded twice, by the drawing threads and then by rd_draw, and
+// each draw's whole state compared (gx_par.inl: chk_batch). Kept for it: what each piece of the upload ring is a copy of, what
+// each descriptor table holds, and the draws in order.
+static int g_chk = -1;
+static inline bool chk_on() {
+    if (__builtin_expect(g_chk < 0, 0)) { char v[8]; g_chk = env_get("GUARDIANS_PAR_CHECK", v, sizeof v) && v[0] == '1'; }
+    return g_chk > 0;
+}
+struct ChkPart { const char *what; uint64_t v; };
+struct ChkDraw { uint64_t h[12]; uint64_t vs, ps; };   // (CHK_WHAT)
+static std::mutex g_chk_lock;
+struct ChkSrc { uint64_t end, src, lo; };
+static std::map<uint64_t, ChkSrc> g_chk_ring;         // ring offset -> the bytes it was copied from
+static std::unordered_map<uint64_t, uint64_t> g_chk_tab;   // a table's first descriptor -> what it holds
+static std::vector<ChkDraw> *g_chk_out;
+static const uint64_t CHK_CBS = 1ull << 40;          // (g_chk_ring: the copies in g_cbs, from there on)
+static void chk_ring(uint64_t o, uint64_t n, const void *src, uint64_t lo = 0) {
+    if (!chk_on()) return;
+    std::lock_guard<std::mutex> g(g_chk_lock);
+    auto a = g_chk_ring.lower_bound(o);
+    while (a != g_chk_ring.end() && a->first < o + n) a = g_chk_ring.erase(a);
+    g_chk_ring[o] = {o + n, (uint64_t)src, lo};
+}
+static SnapCache g_snap_cache(1 << 17);
 static SnapCache g_snap_frame(1 << 17);                    // the same for the whole frame: the title's vertex and index data
 static void gfx_wait(uint64_t v);
 // the ring (or the view ring) is full: until the oldest submission is done, its part free again
@@ -491,9 +551,11 @@ static void oq_list_closing(DList *l);            // gx_query.inl
 static void cb_late_flush();                     // (stage_tables: constants copied when the list closes)
 static uint64_t gfx_submit() {
     if (!G.open) return G.submitted;
+    if (g_par_batch) par_submitting();            // (the rings are full in the middle of a batch: what was recorded ahead starts over)
     oq_list_closing(G.list);                      // occlusion queries still counting end in this list
     if (g_in_draw) g_draw_broken = true;          // the list this draw is being recorded into ends here
     g_snap_cache.clear();
+    par_closed();
     cb_late_flush();                              // the constant windows bound in this list, as they are now
     gt_end(G.list, G.submitted + 1);
     uint64_t v = ++G.submitted;
@@ -507,6 +569,7 @@ static uint64_t gfx_submit() {
 }
 static bool ctx_live(GxContext *c);
 static uint64_t rd_flush();
+static void lc_break(int kind);                   // gx_census.inl
 #include "gx_query.inl"
 static void gfx_bury(IUnknown *o) {
     if (!o) return;
@@ -569,6 +632,21 @@ static void gv_make_room(uint32_t need) {
     gfx_wait(G.submitted);
     G.gv_head = G.gv_tail = 0;
 }
+// Two shader-visible sampler heaps (2048 descriptors each, D3D12's limit), used in turn: when the one in use is full, the
+// tables start again in the other, which the GPU is long past by then. With one, the CPU waited for the GPU to finish
+// everything (every few seconds in mission 1's cutscenes, whose ~70 tables a frame fill a heap in about 2 s).
+static inline uint32_t samp_half_end() { return G.gs_cap; }
+static void samp_heap_full() {
+    gfx_submit();                                 // (what is recorded so far uses this heap)
+    const uint64_t mine = G.submitted;
+    if (G.gpu_samp_alt) {
+        gfx_wait(G.gs_other_done);
+        G.gs_other_done = mine;
+        std::swap(G.gpu_samp, G.gpu_samp_alt);
+    } else gfx_wait(mine);
+    G.samp_tables.clear(); G.gs_next = 0; G.samp_gen++; G.gs_resets++;
+    gfx_list();
+}
 static void gfx_reserve() {
     PROF(PB_RESERVE);
     const uint64_t RING_NEED = 48ull << 20;
@@ -578,11 +656,7 @@ static void gfx_reserve() {
         ring_wait_oldest();
     }
     gv_make_room(VIEW_NEED);
-    if (G.gs_next + SAMP_NEED > G.gs_cap) {
-        gfx_submit();
-        gfx_wait(G.submitted);
-        G.samp_tables.clear(); G.gs_next = 0; G.samp_gen++;
-    }
+    if (G.gs_next + SAMP_NEED > samp_half_end()) samp_heap_full();
 }
 static uint32_t gv_alloc(uint32_t n) {
     if (G.gv_head + n > G.gv_cap || (G.gv_head < G.gv_tail && G.gv_head + n >= G.gv_tail)) gv_make_room(n);
@@ -675,6 +749,7 @@ static bool gfx_init(GxDevice *d) {
         !heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, false, &G.cpu_samp) ||
         !heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1000000, true, &G.gpu_view) ||
         !heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, true, &G.gpu_samp)) return false;
+    if (!heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, true, &G.gpu_samp_alt)) G.gpu_samp_alt = NULL;
     G.inc_view = G.d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     G.inc_rtv = G.d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     G.inc_dsv = G.d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
@@ -682,9 +757,9 @@ static bool gfx_init(GxDevice *d) {
     G.gv_cap = GV_FIXED - 256;                  // the ring (a table's 143-entry range stays inside the heap); then the fixed tables
     G.gs_cap = 2048;
     {
-        ID3D12DescriptorHeap *hs[6] = {G.gpu_view, G.cpu_view, G.gpu_samp, G.cpu_rtv, G.cpu_dsv, G.cpu_samp};
-        for (int i = 0; i < 6; i++)
-            g_hb[i] = HeapBase{hs[i], hs[i]->GetCPUDescriptorHandleForHeapStart().ptr, i == 0 || i == 2 ? hs[i]->GetGPUDescriptorHandleForHeapStart().ptr : 0};
+        ID3D12DescriptorHeap *hs[7] = {G.gpu_view, G.cpu_view, G.gpu_samp, G.cpu_rtv, G.cpu_dsv, G.cpu_samp, G.gpu_samp_alt};
+        for (int i = 0; i < 7; i++)
+            if (hs[i]) g_hb[i] = HeapBase{hs[i], hs[i]->GetCPUDescriptorHandleForHeapStart().ptr, i == 0 || i == 2 || i == 6 ? hs[i]->GetGPUDescriptorHandleForHeapStart().ptr : 0};
     }
     // upload ring
     // System memory (the upload heap). GUARDIANS_RING_VRAM=1 (test): video memory where the GPU has an upload heap there
@@ -763,7 +838,7 @@ static void res_barrier(DList *l, GpuRes *g, D3D12_RESOURCE_STATES want) {
         }
     }
     if (g->state == want) {
-        if (want & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_STREAM_OUT)) tab_moved_here();
+        if (want & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_STREAM_OUT)) tab_moved_ready();
         if (want == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
             D3D12_RESOURCE_BARRIER b = {};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -784,7 +859,9 @@ static void res_barrier(DList *l, GpuRes *g, D3D12_RESOURCE_STATES want) {
         if (g->buffer) want = D3D12_RESOURCE_STATE_GENERIC_READ;
         else if (cur_read) want = (D3D12_RESOURCE_STATES)(g->state | want);
     }
-    tab_moved_here();
+    // (leaving a read state, or being a target: draws counted on it. An upload or a compute output becoming readable: nobody did)
+    if ((g->state && !(g->state & ~READS)) || (g->state & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE))) tab_moved_here();
+    else tab_moved_ready();
     D3D12_RESOURCE_BARRIER b = {};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = g->r;
@@ -1108,7 +1185,8 @@ static void watch_write(const GxResource *r, const char *how, uint64_t sh1, uint
 static void untile_forget(GpuRes *g);           // (gx_untile.inl)
 static GpuRes *res_gpu(GxResource *r) {
     if (r->g && r->g->r) return r->g;
-    tab_moved_here();
+    // (a buffer's first: nobody can have counted on it. A texture's may be over memory others are sampled through: g_alias)
+    if (r->dim == 1) tab_moved_ready(); else tab_moved_here();
     if (!r->g) r->g = new GpuRes();
     GpuRes *g = r->g;
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
@@ -1662,8 +1740,10 @@ static void alias_last_forget(GpuRes *g) {
 }
 static void res_gpu_free(GxResource *r) {
     if (!r->g) return;
+    const ParQuiet quiet;
     std::lock_guard<std::mutex> lk(G.lock);
     if (G.last_sc == r) G.last_sc = NULL;
+    if (r->prep) par_forget(r);
     if (r->g->refs > 1) { r->g->refs--; r->g = NULL; return; }     // its alias still uses it
     alias_last_forget(r->g);
     if (r->g->alias_addr) {
@@ -1690,6 +1770,7 @@ static void res_gpu_free(GxResource *r) {
 static uint64_t frames_now() { return G.frames; }
 static void alias_forget(GxResource *r) {
     if (!r->g || !r->addr) return;
+    const ParQuiet quiet;
     std::lock_guard<std::mutex> lk(G.lock);
     if (!r->g || !r->g->alias_addr || r->g->refs > 1) return;       // (an alias still uses it)
     auto it = g_alias.find(r->g->alias_addr);
@@ -2065,7 +2146,7 @@ static bool view_cpu_make(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out) {
     if (!gv) { gv = new GpuView(); v->gpu = gv; }
     float lod = v->kind == 0 ? (v->min_lod > v->res->min_lod ? v->min_lod : v->res->min_lod) : 0.0f;
     if (gv->made && gv->for_res == g->r && gv->lod == lod) { *out = gv->h; return true; }
-    tab_moved_here();
+    if (gv->made) tab_moved_here(); else tab_moved_ready();   // (another descriptor than before / its first)
     if (gv->made) {                               // its resource changed: a new slot (lists not played yet may read the old one)
         G.desc_grave.push_back({G.submitted + 1, v->kind, gv->index});
         gv->made = false;
@@ -2172,6 +2253,7 @@ static bool view_cpu_make(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out) {
 static void view_gpu_free(GxView *v) {
     GpuView *gv = (GpuView *)v->gpu;
     if (!gv) return;
+    const ParQuiet quiet;
     std::lock_guard<std::mutex> lk(G.lock);
     if (gv->made) G.desc_grave.push_back({G.submitted + 1, v->kind, gv->index});   // free once the GPU is past it
     delete gv;
@@ -2208,6 +2290,7 @@ struct StageState {
     uint32_t last_sbase, last_samp_gen;
     bool last_samp_ok;
     uint32_t last_samp_epoch;
+    uint32_t last_sk;                            // ... how many samplers that table holds
     // moved on with every change of its constants / resources (bind_cb, bind_srv, binds_moved), and the tables its last draw
     // used: still right while neither these nor g_tab_epoch moved, in the same command list
     uint32_t cb_rev, srv_rev;
@@ -2258,6 +2341,7 @@ static thread_local std::vector<BindUndo> *g_bind_undo;
 // A bundle that holds its objects (hold_list) is running: what it binds needs no reference of its own - the bundle keeps it
 // for as long as it runs, and every one of its bindings is undone at its end. (Two atomic operations per binding.)
 static thread_local bool g_bind_held;
+static thread_local bool g_bind_free;             // a drawing thread's own state: plain pointers (gx_par.inl)
 // the list whose objects are being collected on this run (gx_defer.inl: hold_list), and the list running now (for the log)
 static std::vector<GxObj *> *g_hold;
 static const GxCmdList *g_list_now;
@@ -2270,6 +2354,7 @@ static void late_use(GxObj *v) {
          l ? (unsigned long long)(frames_now() - l->finished_frame) : 0ull, l ? (unsigned long long)l->runs : 0ull);
 }
 template <class T> static void set_ref(T *&slot, T *v) {
+    if (g_bind_free) { if (slot != v && is_ours(v)) slot = v; return; }
     if (g_hold && v) g_hold->push_back((GxObj *)v);
     if (slot == v) return;
     if (!is_ours(v)) {
@@ -2576,9 +2661,14 @@ static ID3D12PipelineState *gfx_pso_find(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TY
 }
 // The same inputs mixed quickly, and the answers kept: gfx_key is the key of the cache file (it must stay as it is), and
 // took longer to make than everything else here. ns: does the pipeline read LINK_NULL_SLOT.
-static ID3D12PipelineState *gfx_pso(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, DXGI_FORMAT *rtf, UINT nrt, DXGI_FORMAT dsf, UINT samples, bool *ns) {
-    struct E { uint64_t key; ID3D12PipelineState *p; bool ns; };
-    static E t[8192];
+struct PsoQuick { uint64_t key; ID3D12PipelineState *p; bool ns; };
+static PsoQuick g_pso_quick[16384];
+static inline PsoQuick *pso_quick(uint64_t h) {   // the pipeline's entry, or NULL
+    const uint32_t at = (uint32_t)(h ^ h >> 32);
+    for (uint32_t k = 0; k < 4; k++) { PsoQuick &e = g_pso_quick[(at + k) & 16383]; if (e.key == h && e.p) return &e; }
+    return NULL;
+}
+static uint64_t pso_quick_key(const RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, const DXGI_FORMAT *rtf, UINT nrt, DXGI_FORMAT dsf, UINT samples) {
     uint64_t h = kmix(0x70736f2066617374ull, (uint64_t)ptype | (uint64_t)nrt << 8 | (uint64_t)dsf << 16 | (uint64_t)samples << 32 | (uint64_t)g_so_on << 48 | (uint64_t)g_exp_depth_always << 49);
     for (int s = 0; s < 5; s++) h = kmix(h, rs->st[s].shader ? rs->st[s].shader->hash : 0);
     if (rs->st[ST_GS].shader) h = kmix(h, rs->st[ST_GS].shader->so_hash);
@@ -2588,11 +2678,19 @@ static ID3D12PipelineState *gfx_pso(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE pt
     h = kmix(h, rs->raster ? rs->raster->hash : 0);
     h = kmix(h, rs->sample_mask);
     for (UINT i = 0; i < nrt; i++) h = kmix(h, (uint64_t)rtf[i]);
-    E &e = t[(h ^ h >> 32) & 8191];
-    if (e.p && e.key == h) { *ns = e.ns; return e.p; }
+    return h;
+}
+static ID3D12PipelineState *gfx_pso(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, DXGI_FORMAT *rtf, UINT nrt, DXGI_FORMAT dsf, UINT samples, bool *ns) {
+    const uint64_t h = pso_quick_key(rs, ptype, rtf, nrt, dsf, samples);
+    if (const PsoQuick *e = pso_quick(h)) { *ns = e->ns; return e->p; }
     ID3D12PipelineState *p = gfx_pso_find(rs, ptype, rtf, nrt, dsf, samples);
     *ns = p && g_pso_null_slot.count(p);
-    if (p) e = E{h, p, *ns};
+    if (p) {
+        const uint32_t at = (uint32_t)(h ^ h >> 32);
+        uint32_t k = 0;
+        while (k < 4 && g_pso_quick[(at + k) & 16383].p) k++;
+        g_pso_quick[(at + (k < 4 ? k : (at >> 14) & 3)) & 16383] = PsoQuick{h, p, *ns};
+    }
     return p;
 }
 static ID3D12PipelineState *cs_pso(GxShader *cs) {
@@ -2750,6 +2848,7 @@ static bool buffer_address(DList *l, GxResource *r, uint64_t offset, uint64_t wa
         if (r->addr && copy_later() && (state == D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER || state == D3D12_RESOURCE_STATE_INDEX_BUFFER))
             cp_add(G.ring_cpu + o, res_cpu(r) + offset, n, g_prof_on > 1 ? bytes_hash(res_cpu(r) + offset, n) | 1 : 0);
         else title_snapshot(G.ring_cpu + o, res_cpu(r) + offset, n, r->addr != 0);
+        chk_ring(o, n, res_cpu(r) + offset);
         if (!offset) late_note(r, o, n);
         cache.put(key, o);
         *va = G.ring_gpu + o;
@@ -2801,6 +2900,7 @@ static bool buffer_address_range(DList *l, GxResource *r, uint64_t offset, uint6
     if (r->addr && copy_later())                  // vertex data in the title's memory: copied by the worker
         cp_add(G.ring_cpu + o + lo, res_cpu(r) + offset + lo, hi - lo, g_prof_on > 1 ? bytes_hash(res_cpu(r) + offset + lo, hi - lo) | 1 : 0);
     else title_snapshot(G.ring_cpu + o + lo, res_cpu(r) + offset + lo, hi - lo, r->addr != 0);
+    chk_ring(o, hi, res_cpu(r) + offset, lo);
     cache.put(key, o);
     *va = G.ring_gpu + o;
     *size = hi;
@@ -2895,10 +2995,13 @@ static const uint64_t CBS_CAP = 8ull << 20;
 // buffer's 64 shifted copies (GpuRes::shift), made at the first such use after the GPU wrote it - one set of barriers -
 // instead of a copy and three barriers per draw (two GPU-culled 64 KiB buffers: ~800 draws a frame, most of the
 // frame's ~2400 barriers). Buffers up to 64 KiB. GUARDIANS_SHIFT_CBV=0: a copy per draw (cbs_copy).
-static bool shift_cbv(DList *l, GpuRes *g, uint64_t off, uint64_t n, D3D12_GPU_VIRTUAL_ADDRESS *va) {
+static bool shift_cbv_on() {
     static int on = -1;
     if (on < 0) { char v[8]; on = env_get("GUARDIANS_SHIFT_CBV", v, sizeof v) && v[0] == '0' ? 0 : 1; }
-    if (!on || !g->buffer || g->shared || g->bytes > (64u << 10) || (off & 3) || off + n > g->bytes) return false;
+    return on == 1;
+}
+static bool shift_cbv(DList *l, GpuRes *g, uint64_t off, uint64_t n, D3D12_GPU_VIRTUAL_ADDRESS *va) {
+    if (!shift_cbv_on() || !g->buffer || g->shared || g->bytes > (64u << 10) || (off & 3) || off + n > g->bytes) return false;
     const uint64_t slot = (g->bytes + 512 + 255) & ~255ull;
     if (!g->shift) {
         D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
@@ -2971,6 +3074,7 @@ static bool cbs_copy(DList *l, GpuRes *src, uint64_t off, uint64_t n, D3D12_GPU_
         l->ResourceBarrier(1, &b);
     }
     l->CopyBufferRegion(g_cbs, o, src->r, off, n);
+    chk_ring(CHK_CBS + o, size, (const uint8_t *)src + (off << 8));
     gp_copy(n);
     g_ncp[2]++;
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; b.Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
@@ -3081,6 +3185,7 @@ static uint64_t srv_record_copy(GxResource *r, uint64_t elem) {
         memcpy(G.ring_cpu + o, res_cpu(r), ok);
         memset(G.ring_cpu + o + ok, 0, n - ok);
     }
+    chk_ring(o, n, res_cpu(r));
     g_snap_cache.put(key, o);
     G.snapshots++;
     G.snap_bytes += n;
@@ -3369,6 +3474,7 @@ static bool cb_bind(DList *l, StageState &st, UINT i, bool compute, int stage, c
                     o = ring_alloc(n, 256);
                     late_src_note(res_cpu(cb) + off, n, cb->addr ? 1 : 2, cb);
                     title_snapshot(G.ring_cpu + o, res_cpu(cb) + off, n, cb->addr != 0);
+                    chk_ring(o, n, res_cpu(cb) + off);
                     if (key) g_snap_cache.put(key, o);
                     G.snapshots++;
                     G.snap_bytes += n;
@@ -3516,6 +3622,88 @@ struct TabCache {
 };
 static TabCache g_tab_bound, g_tab_made;
 static uint32_t stage_samplers(StageState &st);
+static std::unordered_map<uint64_t, std::vector<uint64_t>> g_chk_samp;   // (GUARDIANS_PAR_CHECK) a sampler table's GPU handle -> its descriptors
+static uint64_t chk_addr(uint64_t va) {           // an address in the ring: what is copied there; any other: itself
+    uint64_t o;
+    if (va >= G.ring_gpu && va < G.ring_gpu + G.ring_cap) o = va - G.ring_gpu;
+    else if (g_cbs && va >= g_cbs->GetGPUVirtualAddress() && va < g_cbs->GetGPUVirtualAddress() + CBS_CAP) o = CHK_CBS + (va - g_cbs->GetGPUVirtualAddress());
+    else return kmix(1, va);
+    auto it = g_chk_ring.upper_bound(o);
+    if (it == g_chk_ring.begin()) return 2;
+    --it;
+    if (o >= it->second.end) return 3;
+    return kmix(kmix(4, it->second.src + (o - it->first)), it->second.lo);
+}
+static uint64_t chk_srv(const SrvBind &b) {
+    if (!b.mk) return kmix(5, b.src.ptr);
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = b.d;
+    uint64_t h = kmix(6, (uint64_t)b.r);
+    if (b.r == G.ring && d.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+        uint64_t elem = d.Buffer.StructureByteStride ? d.Buffer.StructureByteStride : 4;
+        if (d.Format != DXGI_FORMAT_UNKNOWN && d.Format != DXGI_FORMAT_R32_TYPELESS) { UINT bpe, blk; fmt_info(d.Format, &bpe, &blk); elem = bpe; }
+        h = kmix(h, chk_addr(G.ring_gpu + d.Buffer.FirstElement * elem));
+        d.Buffer.FirstElement = 0;
+    }
+    const uint64_t *w = (const uint64_t *)&d;
+    for (size_t k = 0; k < sizeof d / 8; k++) h = kmix(h, w[k]);
+    return h;
+}
+static void chk_cb_table(uint32_t base, uint32_t mask, uint32_t ok, const CbBind *o) {
+    if (!chk_on()) return;
+    std::lock_guard<std::mutex> g(g_chk_lock);
+    uint64_t h = 7;
+    for (uint32_t m = mask; m; m &= m - 1) {
+        const UINT i = (UINT)__builtin_ctz(m);
+        h = kmix(h, i | 0x100);
+        h = ok >> i & 1 ? kmix(kmix(h, chk_addr(o[i].cd.BufferLocation)), o[i].cd.SizeInBytes) : kmix(h, 8);
+    }
+    g_chk_tab[base] = h;
+}
+static void chk_srv_table(uint32_t base, const uint64_t *mask, const SrvBind *o) {
+    if (!chk_on()) return;
+    std::lock_guard<std::mutex> g(g_chk_lock);
+    uint64_t h = 9;
+    for (int x = 0; x < 2; x++) for (uint64_t m = mask[x]; m; m &= m - 1) { const UINT i = x * 64 + (UINT)__builtin_ctzll(m); h = kmix(kmix(h, i), chk_srv(o[i])); }
+    g_chk_tab[base] = h;
+}
+static const char *const CHK_WHAT[12] = {"pipeline", "targets", "viewports", "scissors", "blend / stencil / topology", "constants", "resources", "samplers", "vertices", "indices", "arguments", "kind"};
+static void chk_draw(std::vector<ChkDraw> *out, const RState *rs, const EmitCache &E, const D3D12_VERTEX_BUFFER_VIEW *vbv, UINT nvb, const D3D12_INDEX_BUFFER_VIEW *ibv, int k, UINT a, UINT b, UINT cc,
+                     INT d, UINT e, const void *ind, uint64_t ind_off) {
+    ChkDraw x = {};
+    std::lock_guard<std::mutex> g(g_chk_lock);
+    x.vs = rs->st[ST_VS].shader ? rs->st[ST_VS].shader->hash : 0;
+    x.ps = rs->st[ST_PS].shader ? rs->st[ST_PS].shader->hash : 0;
+    x.h[0] = (uint64_t)E.pso;
+    x.h[1] = kmix(kmix(E.nrt, E.has_ds), E.has_ds ? E.dsv.ptr ^ (uint64_t)E.dsv_res : 0);
+    for (UINT i = 0; i < E.nrt && i < 8; i++) x.h[1] = kmix(x.h[1], E.rtv[i].ptr ^ (uint64_t)E.rtv_res[i]);
+    x.h[2] = E.nvp; for (UINT i = 0; i < E.nvp; i++) for (int q = 0; q < 3; q++) x.h[2] = kmix(x.h[2], ((const uint64_t *)&E.vp[i])[q]);
+    x.h[3] = E.nsc; for (UINT i = 0; i < E.nsc; i++) for (int q = 0; q < 2; q++) x.h[3] = kmix(x.h[3], ((const uint64_t *)&E.sc[i])[q]);
+    x.h[4] = kmix(kmix(kmix(kmix(0, ((const uint64_t *)E.bf)[0]), ((const uint64_t *)E.bf)[1]), E.sref), (uint64_t)E.topo);
+    for (int s = 0; s < 5; s++) {
+        const GxShader *sh = rs->st[s].shader;
+        if (!sh) continue;
+        auto tab = [&](int root, uint64_t heap_gpu0, UINT inc) {
+            const uint32_t at = (uint32_t)((E.tab[root] - heap_gpu0) / inc);
+            auto it = g_chk_tab.find(at);
+            return it == g_chk_tab.end() ? 0xbadull : it->second;
+        };
+        if (sh->cb_mask) x.h[5] = kmix(kmix(x.h[5], s), tab(s * 3, heap_gpu(G.gpu_view, G.inc_view, 0).ptr, G.inc_view));
+        if (sh->srv_used) x.h[6] = kmix(kmix(x.h[6], s), tab(s * 3 + 1, heap_gpu(G.gpu_view, G.inc_view, 0).ptr, G.inc_view));
+        if (sh->samp_mask) {
+            auto it = g_chk_samp.find(E.tab[s * 3 + 2]);
+            x.h[7] = kmix(x.h[7], s);
+            const uint32_t k = 32 - __builtin_clz(sh->samp_mask);
+            if (it == g_chk_samp.end() || it->second.size() < k) x.h[7] = kmix(x.h[7], 0xbadull);
+            else for (uint32_t i = 0; i < k; i++) x.h[7] = kmix(x.h[7], it->second[i]);
+        }
+    }
+    for (UINT i = 0; i < nvb; i++) if (vbv[i].SizeInBytes) x.h[8] = kmix(kmix(kmix(x.h[8], i), chk_addr(vbv[i].BufferLocation)), (uint64_t)vbv[i].SizeInBytes << 32 | vbv[i].StrideInBytes);
+    if (ibv && ibv->SizeInBytes) x.h[9] = kmix(chk_addr(ibv->BufferLocation), (uint64_t)ibv->SizeInBytes << 32 | ibv->Format);
+    x.h[10] = kmix(kmix(kmix(a, b), cc), (uint64_t)(uint32_t)d << 32 | e);
+    if (ind) x.h[10] = kmix(x.h[10], ind == G.ring ? chk_addr(G.ring_gpu + ind_off) : kmix((uint64_t)ind, ind_off));
+    x.h[11] = (uint64_t)k;
+    out->push_back(x);
+}
 static inline void gfx_table(DList *l, UINT root, D3D12_GPU_DESCRIPTOR_HANDLE h) {
     if (EC.tab[root] == h.ptr) return;
     EC.tab[root] = h.ptr;
@@ -3565,6 +3753,7 @@ static void stage_tables_gfx(DList *l, StageState &st, int s) {
                     if (ok >> i & 1) l->MkCbv(&o[i].cd, dst); else l->CopyDesc(dst, G.null_cbv);
                 }
                 g_tab_made.put(k, base, 0);
+                chk_cb_table(base, sh->cb_mask, ok, o);
                 g_tab_n[0][2]++;
                 if (prof_on()) {
                     static D3D12_GPU_VIRTUAL_ADDRESS was[6][N_CBV];
@@ -3627,6 +3816,7 @@ static void stage_tables_gfx(DList *l, StageState &st, int s) {
                         if (o[i].mk) l->MkSrv(o[i].r, &o[i].d, dst); else l->CopyDesc(dst, o[i].src);
                     }
                 g_tab_made.put(k, base, 0);
+                chk_srv_table(base, sh->srv_mask, o);
                 g_tab_n[1][2]++;
             }
             const uint32_t now = tw.epoch;
@@ -3791,40 +3981,41 @@ static void stage_tables(DList *l, StageState &st, bool compute, UINT root_base,
         l->SetGraphicsRootDescriptorTable(root_base + RS_SAMP, heap_gpu(G.gpu_samp, G.inc_samp, sbase));
     }
 }
+// The samplers a stage's shader declares (the first k of its 16 slots): a table per combination, k descriptors long - the
+// shader-visible sampler heap holds 2048, so tables of 16 filled it after 128 combinations, and each time it was begun again
+// the CPU waited for the GPU (mission 1's cutscenes did that every few seconds; now: samp_heap_full). The stage's last table first.
+// A table starts at least 16 before the heap's end (the root signature's range is 16 long).
+static inline uint32_t samp_count(const StageState &st) { return st.shader && st.shader->samp_mask ? 32 - __builtin_clz(st.shader->samp_mask) : N_SAMP; }
 static uint32_t stage_samplers(StageState &st) {
-    // samplers: a cached table per combination (the stage's last one first: no hashing, no lookup)
-    uint64_t key = 1469598103934665603ull;
-    D3D12_CPU_DESCRIPTOR_HANDLE sh[N_SAMP];
+    const uint32_t k = samp_count(st);
     bool same_samp = st.last_samp_ok && st.last_samp_gen == G.samp_gen;
-    if (same_samp && st.last_samp_epoch == g_samp_epoch && !memcmp(st.samp, st.last_sp, sizeof st.samp)) return st.last_sbase;
-    for (UINT i = 0; i < N_SAMP && same_samp; i++)                    // the same objects, their slots unchanged: the same table
+    if (same_samp && st.last_sk >= k && st.last_samp_epoch == g_samp_epoch && !memcmp(st.samp, st.last_sp, sizeof st.samp)) return st.last_sbase;
+    D3D12_CPU_DESCRIPTOR_HANDLE sh[N_SAMP];
+    for (UINT i = 0; i < N_SAMP && same_samp; i++)                    // the same objects, their slots unchanged: the same descriptors
         same_samp = st.samp[i] == st.last_sp[i] && (st.samp[i] ? st.samp[i]->samp_index : 0u) == st.last_si[i] && (!st.samp[i] || st.samp[i]->samp_index);
-    if (!same_samp) {
+    if (same_samp) for (UINT i = 0; i < N_SAMP; i++) sh[i].ptr = (SIZE_T)st.last_sh[i];
+    else {
         same_samp = st.last_samp_ok && st.last_samp_gen == G.samp_gen;
         for (UINT i = 0; i < N_SAMP; i++) { sh[i] = sampler_cpu(st.samp[i]); same_samp = same_samp && sh[i].ptr == st.last_sh[i]; }
         for (UINT i = 0; i < N_SAMP; i++) { st.last_sp[i] = st.samp[i]; st.last_si[i] = st.samp[i] ? st.samp[i]->samp_index : 0u; }
     }
-    uint32_t sbase;
     st.last_samp_epoch = g_samp_epoch;
-    if (same_samp) sbase = st.last_sbase;
-    else {
-    for (UINT i = 0; i < N_SAMP; i++) key = kmix(key, sh[i].ptr);
+    if (same_samp && st.last_sk >= k) return st.last_sbase;
+    uint64_t key = kmix(1469598103934665603ull, k);
+    for (UINT i = 0; i < k; i++) key = kmix(key, sh[i].ptr);
+    uint32_t sbase;
     auto it = G.samp_tables.find(key);
     if (it != G.samp_tables.end()) sbase = it->second;
     else {
-        if (G.gs_next + N_SAMP > G.gs_cap) {     // full: wait for the GPU, start again
-            gfx_submit(); gfx_wait(G.submitted);
-            G.samp_tables.clear(); G.gs_next = 0; G.samp_gen++;
-            gfx_list();
-        }
-        sbase = G.gs_next; G.gs_next += N_SAMP;
-        for (UINT i = 0; i < N_SAMP; i++)
+        if (G.gs_next + k + N_SAMP > samp_half_end()) samp_heap_full();   // (the range of 16 stays inside the heap)
+        sbase = G.gs_next; G.gs_next += k;
+        for (UINT i = 0; i < k; i++)
             G.d3d->CopyDescriptorsSimple(1, heap_cpu(G.gpu_samp, G.inc_samp, sbase + i), sh[i], D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
         G.samp_tables[key] = sbase;
+        if (chk_on()) { std::lock_guard<std::mutex> g(g_chk_lock); std::vector<uint64_t> &v = g_chk_samp[heap_gpu(G.gpu_samp, G.inc_samp, sbase).ptr]; v.clear(); for (UINT i = 0; i < k; i++) v.push_back(sh[i].ptr); }
     }
     for (UINT i = 0; i < N_SAMP; i++) st.last_sh[i] = sh[i].ptr;
-    st.last_sbase = sbase; st.last_samp_gen = G.samp_gen; st.last_samp_ok = true;
-    }
+    st.last_sbase = sbase; st.last_samp_gen = G.samp_gen; st.last_samp_ok = true; st.last_sk = k;
     return sbase;
 }
 #include "gx_gpuprof.inl"
@@ -4305,6 +4496,38 @@ static void drop_status() {                       // the status thread
     hlog("own: draws left out:%s", t.c_str());
 }
 // any per-draw diagnostic on (looked at once a frame: some arm themselves at a time given)
+// A draw that can change nothing is left out: no color, depth or stencil written, no UAV, no stream output, and no query
+// of the GPU's counting it. The game's occlusion tests are such draws - a box per group of instances, ~1500 a frame in mission 2,
+// between a Begin and an End of a query that is not issued (gx_query.inl, mode 3). GUARDIANS_DRAW_NOTHING=1 (test): drawn.
+static uint64_t g_draws_nothing;
+static bool state_writes_color(const GxState *b, UINT nrt) {
+    if (!b) return true;
+    const D3D11_BLEND_DESC *d = (const D3D11_BLEND_DESC *)b->desc;
+    for (UINT i = 0; i < nrt && i < 8; i++) if (d->RenderTarget[d->IndependentBlendEnable ? i : 0].RenderTargetWriteMask & 15) return true;
+    return false;
+}
+static bool state_writes_depth(const GxState *z) {
+    if (!z) return true;                          // (D3D11's default: tested and written)
+    const D3D11_DEPTH_STENCIL_DESC *d = (const D3D11_DEPTH_STENCIL_DESC *)z->desc;
+    if (d->DepthEnable && d->DepthWriteMask != D3D11_DEPTH_WRITE_MASK_ZERO) return true;
+    if (!d->StencilEnable || !d->StencilWriteMask) return false;
+    for (const D3D11_DEPTH_STENCILOP_DESC &f : {d->FrontFace, d->BackFace})
+        if (f.StencilFailOp != D3D11_STENCIL_OP_KEEP || f.StencilDepthFailOp != D3D11_STENCIL_OP_KEEP || f.StencilPassOp != D3D11_STENCIL_OP_KEEP) return true;
+    return false;
+}
+static bool g_null_uavs;                          // the fixed table of null UAVs is written
+static bool draw_does_nothing(const RState *rs) {
+    static int on = -1;
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_DRAW_NOTHING", v, sizeof v) && v[0] == '1'); }
+    if (!on) return false;
+    if (rs->dsv && state_writes_depth(rs->depth)) return false;
+    if (rs->st[ST_PS].shader && rs->nrtv && state_writes_color(rs->blend, rs->nrtv)) {
+        for (UINT i = 0; i < rs->nrtv && i < 8; i++) if (rs->rtv[i]) return false;
+    }
+    if (rs->st[ST_GS].shader && rs->st[ST_GS].shader->so_hash) return false;
+    for (int s = 0; s < 5; s++) if (rs->st[s].shader && rs->st[s].shader->uav_used) return false;
+    return !oq_counting();
+}
 static bool draw_diag() {
     static uint64_t frame = ~0ull;
     static bool on;
@@ -4317,10 +4540,14 @@ static bool draw_diag() {
 static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UINT e) {
     if (!ctx_live(c)) return;
     if (!a || ((k == DK_INSTANCED || k == DK_INDEXED_INSTANCED) && !b)) return;      // nothing to draw
+    if (PW *w = t_pw) return par_draw(*w, c, (int)k, a, b, cc, d, e);   // a drawing thread, ahead of its turn
+    RState *rs = ctx_rs(c);
+    if (draw_does_nothing(rs) && !draw_diag()) { g_draws_nothing++; return; }
+    const ParStop stop;
+    lc_break(0);
     std::lock_guard<std::mutex> lk(G.lock);
     PROF(PB_DRAW);
     { static bool joined; if (!joined) { joined = true; smp_join('R'); } }
-    RState *rs = ctx_rs(c);
     if (!rs->st[ST_VS].shader) return draw_dropped(__LINE__, rs, a);
     if (g_watch_on == 2) {   // GUARDIANS_WATCH_BUFFERS=all: vertex buffers drawn for the first time, per frame (bursts = objects switched on)
         static uint64_t frame = ~0ull;
@@ -4379,7 +4606,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             next_s = t + 1;
         }
     }
-    if (G.draws_in_part >= PART_DRAWS) gfx_cut();
+    if (G.draws_in_part >= PART_DRAWS && !g_par_batch) gfx_cut();
     gfx_reserve();
     DList *l = gfx_list();
     if (!l) return draw_dropped(__LINE__, rs, a);
@@ -4503,7 +4730,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
         EC.sref = ~0u;
         EC.topo = (D3D12_PRIMITIVE_TOPOLOGY)-1;
         EC.nrt = ~0u;
-        for (float &f : EC.bf) f = 1.0f;          // what a D3D12 list starts with (taken for 0, a draw with factor 0 got 1)
+        memset(EC.bf, 0xff, sizeof EC.bf);        // not known: set by the first draw (a part may follow another in one D3D12 list)
     }
     if (EC.root != G.rs_gfx) { l->SetGraphicsRootSignature(G.rs_gfx); EC.root = G.rs_gfx; }
     for (int s = 0; s < 5; s++) if (rs->st[s].shader) { if (G.tier3 && !cb_late_on()) stage_tables_gfx(l, rs->st[s], s); else stage_tables(l, rs->st[s], false, s * 3, NULL); }
@@ -4512,9 +4739,8 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     bool any_uav = false;
     for (UINT i = 0; i < N_UAV && !any_uav; i++) any_uav = rs->gfx_uav[i] != NULL && (uav_decl >> i & 1);
     if (!any_uav) {                               // none bound: the fixed table of null views
-        static bool made;
-        if (!made) {
-            made = true;
+        if (!g_null_uavs) {
+            g_null_uavs = true;
             for (UINT i = 0; i < N_UAV; i++)
                 G.d3d->CopyDescriptorsSimple(1, heap_cpu(G.gpu_view, G.inc_view, GV_FIXED + i), G.null_uav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
@@ -4683,6 +4909,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     }
     ID3D12Resource *ind_res = NULL;
     uint64_t ind_off = 0;
+    D3D12_INDEX_BUFFER_VIEW chk_ibv = {};
     if (k == DK_INDIRECT) {                       // the arguments: the buffer itself when the GPU wrote it, else its bytes now
         UINT stride = g_ind_indexed ? 20 : 16;
         ID3D12CommandSignature *&sig = g_sig_draw[g_ind_indexed];
@@ -4726,6 +4953,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
         if (exact) { if (k == DK_INDEXED) b = 0; else cc = 0; }
         D3D12_INDEX_BUFFER_VIEW ibv = {va, (UINT)n, (rs->ib_fmt == 1 || rs->ib_fmt == DXGI_FORMAT_R32_UINT) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT};
         l->IASetIndexBuffer(&ibv);
+        chk_ibv = ibv;
     }
     if (g_draw_broken) {                          // the rings ran out in the middle: this draw is left out
         static volatile int32_t n;
@@ -5015,6 +5243,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
            rz ? (int)rz->CullMode : -1, rz ? (int)rz->DepthClipEnable : -1, rz ? rz->DepthBias : 0, rs->vp[0].Width, rs->vp[0].Height, rs->vp[0].MinDepth,
            rs->vp[0].MaxDepth);
     }
+    if (g_chk_out) chk_draw(g_chk_out, rs, EC, vbv, nvb, &chk_ibv, (int)k, a, b, cc, d, e, ind_res, ind_off);
     switch (k) {
     case DK_DRAW: l->DrawInstanced(a, 1, b, 0); break;
     case DK_INDEXED: l->DrawIndexedInstanced(a, 1, b, d, 0); break;
@@ -5065,11 +5294,13 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
     }
     G.draws++;
     G.draws_in_part++;
-    if (++G.draws_in_list >= 2000) gfx_submit();
+    if (++G.draws_in_list >= 2000 && !g_par_batch) gfx_submit();
 }
 // DispatchIndirect: the three group counts at a byte offset of a buffer, read by the GPU (ExecuteIndirect)
 static ID3D12CommandSignature *g_sig_dispatch;
 static void rd_dispatch(GxContext *c, UINT x, UINT y, UINT z, GxResource *args = NULL, UINT args_off = 0) {
+    const ParStop stop;
+    lc_break(1);
     PROF(PB_DISPATCH);
     if (!ctx_live(c)) return;
     std::lock_guard<std::mutex> lk(G.lock);
@@ -5274,6 +5505,8 @@ static void rd_draw_indirect(GxContext *c, bool indexed, GxResource *args, UINT 
     g_ind_args = NULL;
 }
 static void rd_clear_rtv(GxContext *c, GxView *v, const float *color) {
+    const ParStop stop;
+    lc_break(2);
     if (!ctx_live(c) || !v || !color) return;
     std::lock_guard<std::mutex> lk(G.lock);
     DList *l = gfx_list();
@@ -5288,6 +5521,8 @@ static void rd_clear_rtv(GxContext *c, GxView *v, const float *color) {
     l->ClearRenderTargetView(h, color, 0, NULL);
 }
 static void rd_clear_dsv(GxContext *c, GxView *v, UINT flags, float depth, UINT8 stencil) {
+    const ParStop stop;
+    lc_break(2);
     if (!ctx_live(c) || !v) return;
     std::lock_guard<std::mutex> lk(G.lock);
     DList *l = gfx_list();
@@ -5303,6 +5538,8 @@ static void rd_clear_dsv(GxContext *c, GxView *v, UINT flags, float depth, UINT8
              stencil, (unsigned long long)G.draws);
 }
 static void rd_clear_uav_uint(GxContext *c, GxView *v, const UINT *values) {
+    const ParStop stop;
+    lc_break(2);
     if (!ctx_live(c) || !v || !values) return;
     std::lock_guard<std::mutex> lk(G.lock);
     DList *l = gfx_list();
@@ -5336,6 +5573,8 @@ static void rd_clear_uav_uint(GxContext *c, GxView *v, const UINT *values) {
     l->ClearUnorderedAccessViewUint(heap_gpu(G.gpu_view, G.inc_view, i), h, v->res->g->r, values, 0, NULL);
 }
 static void rd_write_gds(GxContext *c, UINT dword, UINT n, const UINT *vals) {
+    const ParStop stop;
+    lc_break(11);
     if (!ctx_live(c) || !vals || !n || dword >= N_GDS) return;
     std::lock_guard<std::mutex> lk(G.lock);
     DList *l = gfx_list();
@@ -5386,6 +5625,7 @@ static void res_queue_readback(DList *l, GxResource *r) {
 // swung - whole frames saturated yellow / orange, then nearly black, about once a second in combat (recorded play
 // of 2026-11-30). GUARDIANS_READBACK_OLD=1: that old way (test); GUARDIANS_READBACK_WAIT=1: always wait.
 static HRESULT rd_readback(GxResource *r, bool dont_wait) {
+    const ParStop stop;
     if (!r->g || !r->g->rb) return S_OK;                // never copied into by the GPU: the title's own bytes
     PROF(PB_READBACK);
     std::lock_guard<std::mutex> lk(G.lock);
@@ -5471,6 +5711,8 @@ static HRESULT rd_readback(GxResource *r, bool dont_wait) {
     return S_OK;
 }
 static void rd_copy_resource(GxContext *c, GxResource *dst, GxResource *src) {
+    const ParStop stop;
+    lc_break(3);
     if (!ctx_live(c) || !dst || !src) return;
     if (dump_capturing()) hlog("own: dump ev copy %p <- %p (GPU sides %p <- %p, resources %p <- %p)", (void *)dst, (void *)src, (void *)dst->g, (void *)src->g, dst->g ? (void *)dst->g->r : NULL, src->g ? (void *)src->g->r : NULL);
     std::lock_guard<std::mutex> lk(G.lock);
@@ -5506,6 +5748,8 @@ static void rd_copy_resource(GxContext *c, GxResource *dst, GxResource *src) {
 }
 // CopySubresourceRegion(1): a box (or the whole source subresource) to (x, y, z) of the destination subresource
 static void rd_copy_region(GxContext *c, GxResource *dst, UINT dsub, UINT x, UINT y, UINT z, GxResource *src, UINT ssub, const D3D11_BOX *box) {
+    const ParStop stop;
+    lc_break(3);
     if (!ctx_live(c) || !dst || !src) return;
     if (dump_capturing()) {
         const float *f = (const float *)res_cpu(src);
@@ -5558,11 +5802,15 @@ static void rd_copy_region(GxContext *c, GxResource *dst, UINT dsub, UINT x, UIN
     dump_shot(l, dst, "copyregion");
 }
 static uint64_t rd_flush() {
+    const ParStop stop;
+    lc_break(11);
     std::lock_guard<std::mutex> lk(G.lock);
     return G.ready ? gfx_submit() : 0;
 }
 // the next submission's value (what a fence inserted now completes with)
 static uint64_t rd_pending_value() {
+    const ParStop stop;
+    lc_break(8);
     std::lock_guard<std::mutex> lk(G.lock);
     return G.submitted + 1;
 }
@@ -5572,6 +5820,7 @@ static bool rd_fence_pending(uint64_t v) {
     // already submitted: only the GPU is left - no lock (the game polls ~3 million times a second while it waits, and
     // each poll took the renderer's lock from its own thread)
     if (v <= __atomic_load_n(&G.submitted, __ATOMIC_ACQUIRE)) return true;
+    const ParStop stop;
     std::lock_guard<std::mutex> lk(G.lock);
     if (v > G.submitted && G.open) gfx_submit();             // the game waits on it: send what it waits for
     if (v > G.submitted) return false;                          // nothing recorded for it: done
@@ -5715,6 +5964,7 @@ static void out_pass(DList *l, GxResource *src) {
     l->ResourceBarrier(1, &b);
 }
 void rd_gpu_idle() {
+    const ParStop stop;
     std::lock_guard<std::mutex> lk(G.lock);
     if (!G.ready) return;
     gfx_submit();
@@ -5722,6 +5972,7 @@ void rd_gpu_idle() {
 }
 // nothing of the game's to show yet: a clear of the back buffer, presented the same way
 static bool rd_present_clear(const float c[4]) {
+    const ParStop stop;
     std::lock_guard<std::mutex> lk(G.lock);
     if (!G.ready) return false;
     DList *l = gfx_list();
@@ -5732,6 +5983,7 @@ static bool rd_present_clear(const float c[4]) {
 }
 volatile uint64_t g_frame_draws;                   // draws in the last presented frame (guardians_frame_draws)
 static bool rd_present_copy(ID3D12Resource *bb) {
+    const ParStop stop;
     if (g_reupload < 0) { char v[8]; g_reupload = env_get("GUARDIANS_REUPLOAD", v, sizeof v) && v[0] == '1'; if (g_reupload) hlog("own: GUARDIANS_REUPLOAD: large buffers uploaded every frame"); }
     std::lock_guard<std::mutex> lk(G.lock);
     if (!G.ready || !G.last_sc || !G.last_sc->g || !G.last_sc->g->r) return false;

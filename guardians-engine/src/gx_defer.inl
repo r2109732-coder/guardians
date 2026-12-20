@@ -4,6 +4,7 @@
 // through the immediate context's own methods. Halo 5 records bundles once and executes them many times (census:
 // ~150k ExecuteCommandList against ~5k FinishCommandList at the title).
 
+#include "gx_census.inl"
 struct Cmd {
     uint16_t slot;
     uint16_t ptrs;                       // bit i: argument i is an offset into the stream's blob
@@ -21,6 +22,8 @@ struct CmdStream {
     std::vector<Cmd> cmds;
     std::vector<uint32_t> remaps;        // the inherited slots its remap calls read: kind << 16 | stage << 8 | slot
     bool remaps_listed = false;
+    int8_t par = -1;                     // may the drawing threads record it (gx_par.inl): -1 not looked at yet
+    uint32_t par_draws = 0;
     std::vector<uint8_t> blob;
     // Map(WRITE_DISCARD / NO_OVERWRITE) on a deferred context: the bytes the list writes, in blocks of their own (the
     // list keeps them; replay copies each into the resource where the list unmapped it). D3D11 renames a discarded
@@ -43,6 +46,7 @@ struct Inherited {
     UINT cb_off[6][N_CBV], cb_num[6][N_CBV];
 };
 static thread_local Inherited *g_inherited;
+static thread_local const RState *t_inherit;   // the same for a drawing thread (gx_par.inl)
 static thread_local int g_list_depth;          // command lists being replayed on this thread (0: the game's own calls)
 static int g_list_depth_now() { return g_list_depth; }               // replay: a[0] resource, a[1] block, a[2] byte offset, a[3] bytes
 
@@ -185,6 +189,8 @@ static volatile int64_t g_replays, g_replayed_cmds;
 // bloom made it a white blob. The shadow-caster bundles drew into another shadow map (106b60000) than the one bound
 // (107290000). Lists recorded per frame (flag 0) keep their own bindings (the UI's).
 static const uint32_t DEFERRED_BUNDLE = 0x20000;
+static inline bool par_dead(const PW &w);         // gx_par.inl
+static bool bundle_restore_on();
 static void replay(GxContext *imm, const CmdStream *s, int depth, bool bundle = false) {
     for (const Cmd &cmd : s->cmds) {
         if (bundle && cmd.slot == 34) {                  // OMSetRenderTargets: the colour targets inherited, its depth buffer kept
@@ -273,6 +279,15 @@ static void replay(GxContext *imm, const CmdStream *s, int depth, bool bundle = 
         if (cmd.slot == 159 || cmd.slot == 160) {
             UINT st = (UINT)a[0], slot = (UINT)a[1], ist = (UINT)a[2], islot = (UINT)a[3];
             const Inherited *in = g_inherited;
+            if (const RState *b = t_inherit) {            // (a drawing thread: the state the bundle started with is still there)
+                if (st < 6 && ist < 6) {
+                    RState *rs = ctx_rs(imm);
+                    if (cmd.slot == 160 && slot < N_SRV && islot < N_SRV) bind_srv(rs, (int)st, slot, b->st[ist].srv[islot]);
+                    if (cmd.slot == 159 && slot < N_CBV && islot < N_CBV)
+                        bind_cb(rs, (int)st, slot, b->st[ist].cb[islot], b->st[ist].cb_off[islot], b->st[ist].cb_num[islot]);
+                }
+                continue;
+            }
             if (in && st < 6 && ist < 6) {
                 RState *rs = ctx_rs(imm);
                 if (cmd.slot == 160 && slot < N_SRV && islot < N_SRV) bind_srv(rs, (int)st, slot, in->srv[ist][islot]);
@@ -282,7 +297,11 @@ static void replay(GxContext *imm, const CmdStream *s, int depth, bool bundle = 
             }
             continue;
         }
-        if (is_draw_slot(cmd.slot)) { *(uint64_t *)((uint8_t *)imm + 0x170) = cmd.ds; g_replay_ra = cmd.ra; }
+        if (is_draw_slot(cmd.slot)) {
+            if (t_pw && par_dead(*t_pw)) return;          // (what it counted on has changed: this is recorded again)
+            *(uint64_t *)((uint8_t *)imm + 0x170) = cmd.ds;
+            g_replay_ra = cmd.ra;
+        }
         if ((cmd.slot == 47 || cmd.slot == 116) && cmd.fbits == 0xc0) {
             const CopyRegionArgs *r = (const CopyRegionArgs *)a[0];
             rd_copy_region(imm, r->d, r->dsub, r->x, r->y, r->z, r->s, r->ssub, r->has_box ? &r->box : NULL);
@@ -292,6 +311,7 @@ static void replay(GxContext *imm, const CmdStream *s, int depth, bool bundle = 
     }
     __atomic_add_fetch(&g_replayed_cmds, (int64_t)s->cmds.size(), __ATOMIC_RELAXED);
 }
+#include "gx_par.inl"
 // After a bundle: the executing context's bindings as they were before it. A bundle's own bindings stay inside it on
 // the console - the game binds a vertex shader, executes bundles that bind theirs, then binds a new input layout and
 // draws without binding its vertex shader again (it is still bound, as far as the game knows). Left as the bundle had
@@ -367,8 +387,10 @@ static void hold_list(CmdStream *s, std::vector<GxObj *> &seen) {
 // restore set, the bindings it had are put back afterwards (bundles: always, see bundle_undo).
 static void STDMETHODCALLTYPE ctx_execute_command_list(GxContext *c, GxCmdList *l, BOOL restore) {
     if (!l || !l->stream) return;
+    if (par_list(c, l, restore)) return;          // recorded by the drawing threads (gx_par.inl)
     __atomic_add_fetch(&g_replays, 1, __ATOMIC_RELAXED);
     static thread_local int depth;
+    const ListNote note(l, restore, c->deferred ? 99 : depth, ((const CmdStream *)l->stream)->cmds.size());
     RState saved;
     bool keep = restore && c->rs;
     if (keep) {
