@@ -30,7 +30,7 @@ Start `Guardians.exe` and choose the game's exe in the launcher (GAME EXE): the 
 ### Controls
 
 - **Controllers:** any Xbox-type (XInput) controller, also one turned on after the game started. Others (DualSense, Steam Controller) work when the game is started from Steam, through Steam Input.
-- **Controller layout:** the Controls page's first row picks the game's own button layouts (Halo 5) or Halo Infinite's: melee and ground pound on the right stick click, crouch and slide on B, the Thruster Pack on RB, everything else as in the game's Default layout (keep the game's own button layout on Default). The game's menus still use A and B, and the keyboard's keys follow the layout you pick.
+- **Controller layout:** the Controls page's first row picks the game's own button layouts (Halo 5) or Halo Infinite's: melee and ground pound on the right stick click, crouch and slide on B, the Thruster Pack on RB, everything else as in the game's Default layout (keep the game's own button layout on Default). The game's button prompts show the moved buttons too. The game's menus still use A and B, and the keyboard's keys follow the layout you pick.
 - **Keyboard and mouse:** keys and mouse buttons press the controller's buttons, WASD or the arrow keys move, and the mouse turns the view. The defaults follow the game's Default controller layout: left mouse fires, right mouse aims, Space jumps, Q is the Thruster Pack, E and R are action and reload, the mouse wheel switches weapons, G throws a grenade, F melees, Left Shift sprints, Left Ctrl crouches, Tab is the scoreboard and Esc pauses. Change them on the launcher's Controls page.
 - **Menu:** F1, or Back + Start held for a second, opens the launcher's menu over the game (Resume, Controls, the settings, Quit game).
 
