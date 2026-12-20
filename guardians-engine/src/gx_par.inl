@@ -1513,7 +1513,7 @@ static void par_status(uint64_t frames) {         // (the status thread, every 1
     if (m) hlog("own: drawing threads: not ready, a frame:%s", line);
     static uint64_t pw, ww;
     static uint64_t sr;
-    if (G.gs_resets != sr) hlog("own: a half of the sampler heap full: %llu times in 10 s", (unsigned long long)(G.gs_resets - sr));
+    if (G.gs_resets != sr) hlog("own: sampler heap full, the other one used: %llu times in 10 s", (unsigned long long)(G.gs_resets - sr));
     sr = G.gs_resets;
     if (P.n_prep != pw || P.n_want != ww) hlog("own: drawing threads: made ready before a batch, a frame: %.1f; textures sent up after one: %.1f", (P.n_prep - pw) / f, (P.n_want - ww) / f);
     pw = P.n_prep; ww = P.n_want;

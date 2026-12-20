@@ -163,9 +163,9 @@ struct Gfx {
     uint32_t samp_gen;                                    // bumped when the sampler tables start again
     uint32_t list_gen;                                    // bumped when a command list opens
     uint32_t gs_next, gs_cap;
-    uint64_t gs_resets;                           // a half of the sampler heap filled up: on to the other one
-    uint32_t gs_half;                             // the half in use
-    uint64_t gs_other_done;                       // the last submission that used the other half    // upload ring
+    uint64_t gs_resets;                           // the sampler heap in use filled up: on to the other one
+    ID3D12DescriptorHeap *gpu_samp_alt;           // the other one
+    uint64_t gs_other_done;                       // the last submission that used it    // upload ring
     ID3D12Resource *ring;
     uint8_t *ring_cpu;
     D3D12_GPU_VIRTUAL_ADDRESS ring_gpu;
@@ -329,7 +329,7 @@ static const UINT N_CBV = 15, N_SRV = 128, N_SAMP = 16, N_UAV = 8;   // D3D11 bi
 
 // the heaps' start addresses, kept (gfx_init): asking the heap for every descriptor was 5% of the render thread
 struct HeapBase { ID3D12DescriptorHeap *h; SIZE_T cpu; UINT64 gpu; };
-static HeapBase g_hb[6];                          // the shader-visible view heap first: nearly every call
+static HeapBase g_hb[7];                          // the shader-visible view heap first: nearly every call
 static inline D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu(ID3D12DescriptorHeap *h, UINT inc, uint32_t i) {
     for (const HeapBase &b : g_hb) if (b.h == h && b.cpu) return D3D12_CPU_DESCRIPTOR_HANDLE{b.cpu + (SIZE_T)i * inc};
     D3D12_CPU_DESCRIPTOR_HANDLE c = h->GetCPUDescriptorHandleForHeapStart();
@@ -632,16 +632,19 @@ static void gv_make_room(uint32_t need) {
     gfx_wait(G.submitted);
     G.gv_head = G.gv_tail = 0;
 }
-// The shader-visible sampler heap (2048 descriptors, D3D12's limit) is used in two halves: when the one in use is full, the
-// tables start again in the other, which the GPU is long past by then (it used to wait for the GPU to finish everything).
-static inline uint32_t samp_half_end() { return G.gs_half ? G.gs_cap : G.gs_cap / 2; }
+// Two shader-visible sampler heaps (2048 descriptors each, D3D12's limit), used in turn: when the one in use is full, the
+// tables start again in the other, which the GPU is long past by then. With one, the CPU waited for the GPU to finish
+// everything (every few seconds in mission 1's cutscenes, whose ~70 tables a frame fill a heap in about 2 s).
+static inline uint32_t samp_half_end() { return G.gs_cap; }
 static void samp_heap_full() {
-    gfx_submit();                                 // (what is recorded so far uses this half)
+    gfx_submit();                                 // (what is recorded so far uses this heap)
     const uint64_t mine = G.submitted;
-    gfx_wait(G.gs_other_done);
-    G.gs_other_done = mine;
-    G.gs_half ^= 1;
-    G.samp_tables.clear(); G.gs_next = G.gs_half ? G.gs_cap / 2 : 0; G.samp_gen++; G.gs_resets++;
+    if (G.gpu_samp_alt) {
+        gfx_wait(G.gs_other_done);
+        G.gs_other_done = mine;
+        std::swap(G.gpu_samp, G.gpu_samp_alt);
+    } else gfx_wait(mine);
+    G.samp_tables.clear(); G.gs_next = 0; G.samp_gen++; G.gs_resets++;
     gfx_list();
 }
 static void gfx_reserve() {
@@ -746,6 +749,7 @@ static bool gfx_init(GxDevice *d) {
         !heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, false, &G.cpu_samp) ||
         !heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1000000, true, &G.gpu_view) ||
         !heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, true, &G.gpu_samp)) return false;
+    if (!heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2048, true, &G.gpu_samp_alt)) G.gpu_samp_alt = NULL;
     G.inc_view = G.d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     G.inc_rtv = G.d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     G.inc_dsv = G.d3d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
@@ -753,9 +757,9 @@ static bool gfx_init(GxDevice *d) {
     G.gv_cap = GV_FIXED - 256;                  // the ring (a table's 143-entry range stays inside the heap); then the fixed tables
     G.gs_cap = 2048;
     {
-        ID3D12DescriptorHeap *hs[6] = {G.gpu_view, G.cpu_view, G.gpu_samp, G.cpu_rtv, G.cpu_dsv, G.cpu_samp};
-        for (int i = 0; i < 6; i++)
-            g_hb[i] = HeapBase{hs[i], hs[i]->GetCPUDescriptorHandleForHeapStart().ptr, i == 0 || i == 2 ? hs[i]->GetGPUDescriptorHandleForHeapStart().ptr : 0};
+        ID3D12DescriptorHeap *hs[7] = {G.gpu_view, G.cpu_view, G.gpu_samp, G.cpu_rtv, G.cpu_dsv, G.cpu_samp, G.gpu_samp_alt};
+        for (int i = 0; i < 7; i++)
+            if (hs[i]) g_hb[i] = HeapBase{hs[i], hs[i]->GetCPUDescriptorHandleForHeapStart().ptr, i == 0 || i == 2 || i == 6 ? hs[i]->GetGPUDescriptorHandleForHeapStart().ptr : 0};
     }
     // upload ring
     // System memory (the upload heap). GUARDIANS_RING_VRAM=1 (test): video memory where the GPU has an upload heap there
@@ -3618,7 +3622,7 @@ struct TabCache {
 };
 static TabCache g_tab_bound, g_tab_made;
 static uint32_t stage_samplers(StageState &st);
-static std::unordered_map<uint32_t, std::vector<uint64_t>> g_chk_samp;   // (GUARDIANS_PAR_CHECK) a sampler table's first slot -> its descriptors
+static std::unordered_map<uint64_t, std::vector<uint64_t>> g_chk_samp;   // (GUARDIANS_PAR_CHECK) a sampler table's GPU handle -> its descriptors
 static uint64_t chk_addr(uint64_t va) {           // an address in the ring: what is copied there; any other: itself
     uint64_t o;
     if (va >= G.ring_gpu && va < G.ring_gpu + G.ring_cap) o = va - G.ring_gpu;
@@ -3686,7 +3690,7 @@ static void chk_draw(std::vector<ChkDraw> *out, const RState *rs, const EmitCach
         if (sh->cb_mask) x.h[5] = kmix(kmix(x.h[5], s), tab(s * 3, heap_gpu(G.gpu_view, G.inc_view, 0).ptr, G.inc_view));
         if (sh->srv_used) x.h[6] = kmix(kmix(x.h[6], s), tab(s * 3 + 1, heap_gpu(G.gpu_view, G.inc_view, 0).ptr, G.inc_view));
         if (sh->samp_mask) {
-            auto it = g_chk_samp.find((uint32_t)((E.tab[s * 3 + 2] - heap_gpu(G.gpu_samp, G.inc_samp, 0).ptr) / G.inc_samp));
+            auto it = g_chk_samp.find(E.tab[s * 3 + 2]);
             x.h[7] = kmix(x.h[7], s);
             const uint32_t k = 32 - __builtin_clz(sh->samp_mask);
             if (it == g_chk_samp.end() || it->second.size() < k) x.h[7] = kmix(x.h[7], 0xbadull);
@@ -4008,7 +4012,7 @@ static uint32_t stage_samplers(StageState &st) {
         for (UINT i = 0; i < k; i++)
             G.d3d->CopyDescriptorsSimple(1, heap_cpu(G.gpu_samp, G.inc_samp, sbase + i), sh[i], D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
         G.samp_tables[key] = sbase;
-        if (chk_on()) { std::lock_guard<std::mutex> g(g_chk_lock); std::vector<uint64_t> &v = g_chk_samp[sbase]; v.clear(); for (UINT i = 0; i < k; i++) v.push_back(sh[i].ptr); }
+        if (chk_on()) { std::lock_guard<std::mutex> g(g_chk_lock); std::vector<uint64_t> &v = g_chk_samp[heap_gpu(G.gpu_samp, G.inc_samp, sbase).ptr]; v.clear(); for (UINT i = 0; i < k; i++) v.push_back(sh[i].ptr); }
     }
     for (UINT i = 0; i < N_SAMP; i++) st.last_sh[i] = sh[i].ptr;
     st.last_sbase = sbase; st.last_samp_gen = G.samp_gen; st.last_samp_ok = true; st.last_sk = k;
