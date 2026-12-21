@@ -728,6 +728,36 @@ static void *prompt_hud(void *helper, void *out, int button, int action) {
 static void *prompt_menu(void *out, int button, int action) {
     return ((menu_picture_t)(uintptr_t)0x140f39ad0ull)(out, prompt_button(button, action, 1));
 }
+// The game's Settings > Controls diagram labels each button with a string of the preset's tag (+0x80 + button * 4),
+// through its UI's "ControllerMapping" binding StringIdForButton (game+0x124c790: the bound object's first int is the
+// preset, the argument the button). Under the Infinite layout the label of the button whose melee, crouch or Thruster
+// Pack moved goes with them: the right stick click shows RB's label, B the right stick's, RB B's, each only when the
+// preset has one of those actions on that button. The preset's buttons per action come from its 'cnmp' tag, found as
+// the game finds it (the preset list: game+0x4d69288, game+0x71e778; the tag: game+0x87a7c0).
+static const int16_t *preset_buttons(int preset) {
+    uint8_t *list = *(uint8_t **)(uintptr_t)0x144d69288ull;
+    if (!list) return nullptr;
+    uint8_t *presets = (uint8_t *)((void *(*)(void *))(uintptr_t)0x14071e778ull)(list);
+    if (!presets || preset < 0 || preset >= *(int32_t *)(presets + 0x10)) return nullptr;
+    int32_t tag = *(int32_t *)(*(uint8_t **)presets + (uint64_t)preset * 32 + 0x1c);
+    if (tag == -1) return nullptr;
+    uint8_t *t = (uint8_t *)((void *(*)(int32_t *, uint32_t))(uintptr_t)0x14087a7c0ull)(&tag, 0x636e6d70);   // 'cnmp'
+    return t ? (const int16_t *)(t + 0x18) : nullptr;
+}
+typedef void *(*controls_label_t)(int32_t *preset, void *out, int button);
+static void *controls_label(int32_t *preset, void *out, int button) {
+    int from = button;
+    if (controller_layout() == 1 && (button == 9 || button == 11 || button == 15)) {
+        int src = button == 9 ? 15 : button == 11 ? 9 : 11;           // the button whose moved actions now sit here
+        const int16_t *w = preset_buttons(*preset);
+        if (w && (w[3] == src || w[4] == src || w[7] == src)) from = src;   // melee, equipment, crouch
+        static volatile LONG seen[16];
+        if (!InterlockedExchange(&seen[button], 1))
+            hlog("input: the game's Controls diagram labels %s with %s's label (preset %d; Halo Infinite layout)", k_button_names[button],
+                 k_button_names[from], *preset);
+    }
+    return ((controls_label_t)(uintptr_t)0x14124c790ull)(preset, out, from);
+}
 void layout_prompts_start(Image *game) {
     if (!game || (uint64_t)game->base != 0x140000000ull || game->size != 107188224) {
         hlog("input: button prompts keep the game's buttons: not the build of the game the layout option is for");
@@ -737,19 +767,24 @@ void layout_prompts_start(Image *game) {
     static const uint8_t hud_code[20] = {0x48, 0x63, 0xc8, 0x48, 0x8b, 0xd6, 0x44, 0x0f, 0xbf, 0x44, 0x4f, 0x18, 0x48, 0x8b, 0xcd,
                                          0xe8, 0x38, 0xfc, 0xff, 0xff};
     static const uint8_t menu_code[16] = {0x48, 0x63, 0xc8, 0x0f, 0xbf, 0x54, 0x4e, 0x18, 0x48, 0x8b, 0xcf, 0xe8, 0xc2, 0xf3, 0xff, 0xff};
-    uint8_t *hud = (uint8_t *)0x140ac3304ull, *menu = (uint8_t *)0x140f3a6feull, *stubs = (uint8_t *)0x142a1f800ull;
+    static const uint8_t label_code[7] = {0x48, 0x8d, 0x05, 0x88, 0x10, 0x00, 0x00};   // lea rax, StringIdForButton (the binding's function)
+    uint8_t *hud = (uint8_t *)0x140ac3304ull, *menu = (uint8_t *)0x140f3a6feull, *label = (uint8_t *)0x14124b701ull,
+            *stubs = (uint8_t *)0x142a1f800ull;
     bool zero = true;
     for (int i = 0; i < 64; i++) zero = zero && !stubs[i];
-    if (memcmp(hud, hud_code, sizeof hud_code) || memcmp(menu, menu_code, sizeof menu_code) || !zero) {
+    if (memcmp(hud, hud_code, sizeof hud_code) || memcmp(menu, menu_code, sizeof menu_code) || memcmp(label, label_code, sizeof label_code) || !zero) {
         hlog("input: button prompts keep the game's buttons: the game's code is not as expected");
         return;
     }
-    // mov r9d, eax (the HUD's call has three arguments) or mov r8d, eax (the menus' has two); mov rax, ours; jmp rax
-    uint8_t s[32] = {0x41, 0x89, 0xc1, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0, 0xcc,
-                     0x41, 0x89, 0xc0, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0, 0xcc};
-    uint64_t a = (uint64_t)(uintptr_t)&prompt_hud, b = (uint64_t)(uintptr_t)&prompt_menu;
+    // mov r9d, eax (the HUD's call has three arguments) or mov r8d, eax (the menus' has two); mov rax, ours; jmp rax.
+    // The diagram's label function: mov rax, ours; jmp rax (its arguments are passed on as they are)
+    uint8_t s[48] = {0x41, 0x89, 0xc1, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0, 0xcc,
+                     0x41, 0x89, 0xc0, 0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0, 0xcc,
+                     0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0, 0xcc, 0xcc, 0xcc, 0xcc};
+    uint64_t a = (uint64_t)(uintptr_t)&prompt_hud, b = (uint64_t)(uintptr_t)&prompt_menu, c = (uint64_t)(uintptr_t)&controls_label;
     memcpy(s + 5, &a, 8);
     memcpy(s + 21, &b, 8);
+    memcpy(s + 34, &c, 8);
     DWORD old;
     if (!VirtualProtect(stubs, sizeof s, PAGE_EXECUTE_READWRITE, &old)) { hlog("input: button prompts: VirtualProtect failed (%lu)", GetLastError()); return; }
     memcpy(stubs, s, sizeof s);
@@ -761,8 +796,14 @@ void layout_prompts_start(Image *game) {
         memcpy(x.call + 1, &rel, 4);
         VirtualProtect(x.call, 5, old, &old);
     }
+    {   // the binding's function pointer: lea rax, [rip + disp32] -> the third stub
+        int32_t rel = (int32_t)((int64_t)(uintptr_t)(stubs + 32) - (int64_t)(uintptr_t)(label + 7));
+        if (!VirtualProtect(label, 7, PAGE_EXECUTE_READWRITE, &old)) { hlog("input: button prompts: VirtualProtect failed (%lu)", GetLastError()); return; }
+        memcpy(label + 3, &rel, 4);
+        VirtualProtect(label, 7, old, &old);
+    }
     FlushInstructionCache(GetCurrentProcess(), (void *)0x140000000ull, 0x2a20000);
-    hlog("input: button prompts follow the controller layout (the HUD's and the menus' button pictures)");
+    hlog("input: button prompts follow the controller layout (the HUD's and the menus' button pictures, the Controls diagram's labels)");
 }
 
 // ---- objects
