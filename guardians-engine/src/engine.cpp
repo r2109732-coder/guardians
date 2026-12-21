@@ -158,6 +158,8 @@ extern "C" __declspec(dllexport) uint64_t guardians_frame_draws() { return g_fra
 extern "C" __declspec(dllexport) void guardians_shot_request(const wchar_t *dir, const char *name) {
     if (dir && name) gx_shot_request(dir, name);
 }
+// the host's title memory, before it unmaps a view of the game's: what of ours holds that memory lets go (how many heaps)
+extern "C" __declspec(dllexport) int guardians_memory_leaving(uint64_t base, uint64_t size) { return gx_memory_leaving(base, size); }
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) dir_init();

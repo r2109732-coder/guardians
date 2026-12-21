@@ -897,6 +897,13 @@ static UINT res_bind(const GxResource *r) {
 // output (the device was lost), not syncing left the UI projection, copied out of a ring, at 0.
 struct TitleHeap { ID3D12Heap *h; uint64_t base, size; ID3D12Resource *whole; };   // whole: a buffer over all of it (title_ring_at)
 static std::map<uint64_t, TitleHeap> g_title_heaps;
+// g_title_heaps' lock: the drawing side looks heaps up and adds them, the game's threads take them away as they free the
+// memory (gx_memory_leaving). Nodes of rings are never removed, so title_ring_at's pointer stays good unlocked.
+static SRWLOCK g_title_heaps_lock = SRWLOCK_INIT;
+struct TitleHeapsLocked {
+    TitleHeapsLocked() { AcquireSRWLockExclusive(&g_title_heaps_lock); }
+    ~TitleHeapsLocked() { ReleaseSRWLockExclusive(&g_title_heaps_lock); }
+};
 static int g_share_mode = -1;                    // GUARDIANS_SHARE=0 turns it off
 static ID3D12Resource *title_buffer(GxResource *r, D3D12_RESOURCE_DESC d) {
     if (g_share_mode < 0) {
@@ -907,6 +914,7 @@ static ID3D12Resource *title_buffer(GxResource *r, D3D12_RESOURCE_DESC d) {
     MEMORY_BASIC_INFORMATION mi = {};
     if (!VirtualQuery((const void *)r->addr, &mi, sizeof mi) || mi.State != MEM_COMMIT) return NULL;
     uint64_t base = (uint64_t)mi.AllocationBase;
+    TitleHeapsLocked locked;
     auto it = g_title_heaps.find(base);
     if (it == g_title_heaps.end()) {
         ID3D12Device3 *d3 = NULL;
@@ -955,6 +963,7 @@ static TitleHeap *title_ring_at(uint64_t a, uint64_t *off) {
     static int on = -1;                           // GUARDIANS_RING_READ=0 (test): such buffers are copied by the CPU, as before
     if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_RING_READ", v, sizeof v) && v[0] == '0'); }
     if (!on || in_title_range(a)) return NULL;
+    TitleHeapsLocked locked;
     auto it = g_title_heaps.upper_bound(a);
     if (it != g_title_heaps.begin()) --it;
     if (it == g_title_heaps.end() || a < it->first || a >= it->first + std::max<uint64_t>(it->second.size, 0x10000)) {
@@ -984,6 +993,26 @@ static TitleHeap *title_ring_at(uint64_t a, uint64_t *off) {
     }
     *off = a - th.base;
     return &th;
+}
+// The game is about to free [base, base + size) (guardians-host title_memory.cpp, before it unmaps a view there). A heap
+// over the title's memory keeps Windows from unmapping it while the heap lives: leaving a mission once ended the game
+// (2026-12-19: the view under a heap opened 73 s before could not be unmapped as the mission's memory was freed; the
+// game takes a failed VirtualFree as fatal). So our heaps over that memory are released here; the buffers placed in
+// them hold them until they are freed themselves (after the GPU is past them). The rings (outside the title range,
+// with a buffer over all of them) stay.
+int gx_memory_leaving(uint64_t base, uint64_t size) {
+    int n = 0;
+    TitleHeapsLocked locked;
+    for (auto it = g_title_heaps.lower_bound(base); it != g_title_heaps.end() && it->first < base + size;) {
+        if (!in_title_range(it->first) || it->second.whole) { ++it; continue; }
+        if (it->second.h) it->second.h->Release();
+        it = g_title_heaps.erase(it);
+        n++;
+    }
+    static volatile int32_t lg;
+    if (n && __atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 32)
+        hlog("own: the game frees %llx+%llx: %d heap(s) of ours over it let go", (unsigned long long)base, (unsigned long long)size, n);
+    return n;
 }
 // A draw-argument buffer's own memory (GxResource::own_shared, gx.cpp dev_create_buffer) as a D3D12 buffer: a heap
 // over the VirtualAlloc'd block and the buffer placed at its start. The CPU and the GPU then use the same bytes.

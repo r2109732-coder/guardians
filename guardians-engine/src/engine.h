@@ -20,3 +20,4 @@ uint64_t gx_present_array(uint64_t sync, uint64_t threshold, uint64_t flags, uin
 uint64_t gx_frame_statistics(uint64_t count, uint64_t stats);
 uint64_t gx_set_vline(uint64_t a, uint64_t b, uint64_t c);
 void gx_shot_request(const wchar_t *dir, const char *name);   // the next presented picture as <dir>\000-<name>-*.png
+int gx_memory_leaving(uint64_t base, uint64_t size);           // the game frees [base, base + size): our heaps over it go

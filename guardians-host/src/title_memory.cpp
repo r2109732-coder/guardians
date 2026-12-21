@@ -107,16 +107,75 @@ static bool in_gfx(uint64_t a, uint64_t *base = nullptr, uint64_t *size = nullpt
     return false;
 }
 
+// ---- unmapping views. Windows will not unmap a view while a D3D12 heap lies over it (error 87, ERROR_INVALID_PARAMETER):
+// the graphics engine opens heaps over the title's memory for the buffers the CPU and the GPU both write
+// (guardians-engine gx_render.inl title_buffer), and the game frees memory with its buffers still placed there, as the
+// console allows. Leaving a mission ended the game that way (2026-12-19: VirtualFree of the mission's graphics memory
+// failed, which the game takes as fatal). So when Windows refuses, the engine lets go of its heaps over the view
+// (guardians_memory_leaving) and the unmap is tried again; a buffer of the engine's still placed there holds the view
+// until it is freed itself (once the GPU is past it).
+static uint64_t alloc_end(uint64_t ab) {                 // the end of the allocation (view, placeholder, ...) at ab
+    uint64_t p = ab;
+    MEMORY_BASIC_INFORMATION mi;
+    while (VirtualQuery((void *)p, &mi, sizeof mi) && (uint64_t)mi.AllocationBase == ab && mi.State != MEM_FREE) p = (uint64_t)mi.BaseAddress + mi.RegionSize;
+    return p > ab ? p : ab + 0x10000;
+}
+static void engine_leaving(uint64_t a, uint64_t size) {
+    typedef int (*leaving_t)(uint64_t, uint64_t);
+    static leaving_t f;
+    if (!f) {
+        HMODULE m = GetModuleHandleW(L"guardians-engine.dll");
+        if (m) f = (leaving_t)(void *)GetProcAddress(m, "guardians_memory_leaving");
+    }
+    if (f) f(a, size);
+}
+// keep: back to a placeholder (else the addresses are freed); wait_ms: how long to keep trying after the engine let go
+static bool unmap_view(uint64_t ab, bool keep, int wait_ms) {
+    if (p_uv2(GetCurrentProcess(), (void *)ab, keep ? PH_PRESERVE : 0)) return true;
+    DWORD e = GetLastError();
+    if (e != ERROR_INVALID_PARAMETER) { SetLastError(e); return false; }
+    engine_leaving(ab, alloc_end(ab) - ab);
+    for (int waited = 0;; waited += 5) {
+        if (p_uv2(GetCurrentProcess(), (void *)ab, keep ? PH_PRESERVE : 0)) {
+            static volatile LONG n;
+            if (InterlockedIncrement(&n) <= 32) hlog("memory: the view at %llx unmapped once the graphics engine let go of it (%d ms)", (unsigned long long)ab, waited);
+            return true;
+        }
+        if (waited >= wait_ms) break;
+        Sleep(5);
+    }
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return false;
+}
+// views of released reservations Windows would not unmap yet (a buffer of the engine's still placed there): base -> size.
+// Their addresses stay out of new allocations; they are unmapped as soon as Windows lets them go (stuck_retry).
+static std::map<uint64_t, uint64_t> g_stuck;
+static void stuck_retry() {
+    if (g_stuck.empty()) return;
+    static ULONGLONG next;
+    ULONGLONG now = GetTickCount64();
+    if (now < next) return;
+    next = now + 500;
+    for (auto it = g_stuck.begin(); it != g_stuck.end();) {
+        if (p_uv2(GetCurrentProcess(), (void *)it->first, 0)) {
+            hlog("memory: the view at %llx (%llu KiB), left from a released reservation, is unmapped now", (unsigned long long)it->first,
+                 (unsigned long long)(it->second >> 10));
+            title_freed(it->first);
+            it = g_stuck.erase(it);
+        } else ++it;
+    }
+}
+
 // ---- placeholders: make [a, b) (64 KiB aligned, inside one graphics reservation) exactly one placeholder; what is
 // mapped or private there goes back to placeholders first (views unmapped; private allocations released whole)
-static bool make_placeholder(uint64_t a, uint64_t b) {
+static bool make_placeholder(uint64_t a, uint64_t b, int wait_ms = 100) {
     // 1. views and private allocations overlapping [a, b) back to placeholders
     for (uint64_t p = a; p < b;) {
         MEMORY_BASIC_INFORMATION mi;
         if (!VirtualQuery((void *)p, &mi, sizeof mi)) return false;
         uint64_t rb = (uint64_t)mi.BaseAddress, re = rb + mi.RegionSize, ab = (uint64_t)mi.AllocationBase;
         if (mi.Type == MEM_MAPPED) {
-            if (!p_uv2(GetCurrentProcess(), (void *)ab, PH_PRESERVE)) { hlog("memory: unmapping the view at %llx failed (%lu)", (unsigned long long)ab, GetLastError()); return false; }
+            if (!unmap_view(ab, true, wait_ms)) { hlog("memory: unmapping the view at %llx failed (%lu)", (unsigned long long)ab, GetLastError()); return false; }
             continue;                                   // look again: now a placeholder
         }
         auto pr = g_priv.find(ab);
@@ -211,6 +270,7 @@ static LPVOID WINAPI tm_VirtualAlloc(LPVOID addr, SIZE_T size, DWORD type, DWORD
     bool gfx = (type & XMEM_GRAPHICS) != 0;
     void *r = NULL;
     std::lock_guard<std::recursive_mutex> g(g_lock);
+    stuck_retry();
     uint64_t a = (uint64_t)addr;
     if (gfx) p = gfx_protect(protect);
     if (a && (t & MEM_COMMIT) && !(t & MEM_RESERVE) && in_gfx(a) && p_va2) {
@@ -302,16 +362,48 @@ void tm_title_free(void *p) {
     VirtualFree(p, 0, MEM_RELEASE);
 }
 
+// a whole graphics reservation released piece by piece (when it cannot go back to one placeholder): views unmapped,
+// private allocations and placeholders released; a view Windows will not unmap yet stays behind (g_stuck)
+static bool release_pieces(uint64_t gb, uint64_t gs) {
+    bool ok = true;
+    for (uint64_t p = gb; p < gb + gs;) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery((void *)p, &mi, sizeof mi)) return false;
+        uint64_t ab = (uint64_t)mi.AllocationBase, re = (uint64_t)mi.BaseAddress + mi.RegionSize;
+        if (mi.State == MEM_FREE || ab < gb) { p = re; continue; }
+        uint64_t end = alloc_end(ab);
+        if (end <= p) end = re;
+        if (mi.Type == MEM_MAPPED) {
+            if (!unmap_view(ab, false, 0)) {
+                g_stuck[ab] = end - ab;
+                title_taken(ab, end - ab);
+                hlog("memory: the view at %llx (%llu KiB) stays mapped for now: a buffer of the graphics engine is still placed there; "
+                     "the rest of the reservation at %llx is released", (unsigned long long)ab, (unsigned long long)((end - ab) >> 10), (unsigned long long)gb);
+            }
+        } else {
+            g_priv.erase(ab);
+            if (!VirtualFree((void *)ab, 0, MEM_RELEASE)) {
+                hlog("memory: releasing %llx (part of the reservation at %llx) failed (%lu)", (unsigned long long)ab, (unsigned long long)gb, GetLastError());
+                ok = false;
+            }
+        }
+        p = end;
+    }
+    return ok;
+}
+
 static BOOL WINAPI tm_VirtualFree(LPVOID addr, SIZE_T size, DWORD type) {
     void *ra = __builtin_return_address(0);
     std::lock_guard<std::recursive_mutex> g(g_lock);
+    stuck_retry();
     uint64_t a = (uint64_t)addr, gb = 0, gs = 0;
     if (type & MEM_RELEASE) title_freed(a);
     BOOL r;
     if (in_gfx(a, &gb, &gs) && p_va2) {
         if ((type & MEM_RELEASE) && a == gb && (size == 0 || size >= gs)) {
-            // the whole reservation: everything back to placeholders, coalesced, released
-            r = make_placeholder(gb, gb + gs) && VirtualFree((void *)gb, 0, MEM_RELEASE);
+            // the whole reservation: everything back to placeholders, coalesced, released (else piece by piece)
+            r = make_placeholder(gb, gb + gs, 0) && VirtualFree((void *)gb, 0, MEM_RELEASE);
+            if (!r) r = release_pieces(gb, gs);
             if (r) g_gfx.erase(gb);
         } else {
             // part of it: decommit what is private (mapped pages stay until unmapped)
@@ -467,6 +559,7 @@ static PVOID WINAPI tm_MapTitlePhysicalPages(PVOID va, ULONG_PTR count, ULONG ty
     void *ra = __builtin_return_address(0);
     load_apis();
     std::lock_guard<std::recursive_mutex> g(g_lock);
+    stuck_retry();
     uint64_t psz = (type & XMEM_4MB_PAGES) ? 0x400000ull : (type & XMEM_LARGE_PAGES) ? 0x10000ull : 0x1000ull;
     uint64_t a = (uint64_t)va, span = psz * count;
     static volatile LONG k;
