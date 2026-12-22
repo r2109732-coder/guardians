@@ -548,6 +548,9 @@ static BindEv g_bind_ring[64];
 static uint32_t g_bind_n;
 static void bind_note(uint32_t kind, const void *obj, uint64_t ra, uint64_t extra, uint32_t depth);
 static void bind_dump();
+static void pc_seen(GxShader *s);                 // (gx_psocache.inl: a shader the game has made)
+static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *dev, const void *code, SIZE_T len, const void *decl, UINT ndecl, const UINT *strides, UINT nstrides,
+                                                 UINT rast, void *, void **out);
 // the pipeline cache (gx_psocache.inl) rebuilds the game's objects from its recipes with these
 static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T len, void **out);
 static HRESULT make_state(GxDevice *d, uint32_t slot, const void *desc, size_t size, const uint32_t *gcn, void **out);
@@ -1243,8 +1246,14 @@ static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T
     if (out) *out = s; else obj_release(s);
     return S_OK;
 }
-static HRESULT STDMETHODCALLTYPE dev_create_vs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 12, c, n, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_gs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 13, c, n, out); }
+// a shader the game makes: the pipeline list's pipelines that use it can be made ahead now (gx_psocache.inl)
+static HRESULT game_shader(GxDevice *d, uint32_t stage, const void *c, SIZE_T n, void **out) {
+    HRESULT hr = make_shader(d, stage, c, n, out);
+    if (SUCCEEDED(hr) && out && *out) pc_seen((GxShader *)*out);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE dev_create_vs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 12, c, n, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_gs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 13, c, n, out); }
 static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *dev, const void *code, SIZE_T len, const void *decl, UINT ndecl, const UINT *strides, UINT nstrides,
                                                  UINT rast, void *, void **out) {
     if (out) *out = NULL;
@@ -1309,13 +1318,14 @@ static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *dev, const void *cod
         hlog("own: geometry shader %016llx made with stream output: %u entries (first %s%u, slot %u), strides %u %u %u %u, rasterized stream %d",
              (unsigned long long)s->hash, ndecl, ndecl && !s->so_names[0].empty() ? s->so_names[0].c_str() : "-", ndecl ? e[0].SemanticIndex : 0u,
              ndecl ? (unsigned)e[0].OutputSlot : 0u, s->so_strides[0], s->so_strides[1], s->so_strides[2], s->so_strides[3], (int)rast);
+    if (dev) pc_seen(s);                                 // (not the pipeline cache's own)
     if (out) *out = s; else obj_release(s);
     return S_OK;
 }
-static HRESULT STDMETHODCALLTYPE dev_create_ps(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 15, c, n, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_hs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 16, c, n, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_ds(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 17, c, n, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_cs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 18, c, n, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_ps(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 15, c, n, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_hs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 16, c, n, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_ds(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 17, c, n, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_cs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 18, c, n, out); }
 static HRESULT STDMETHODCALLTYPE dev_create_linkage(GxDevice *d, void **out) {
     GxObj *o = new GxObj();
     obj_init(o, d, VT_DEVICECHILD, C_LINKAGE);
@@ -1422,7 +1432,14 @@ static BOOL STDMETHODCALLTYPE dev_is_fence_pending(GxDevice *, UINT64 f) {
     if (((f >> 32) & 0xffff) != 0) { __atomic_add_fetch(&g_fence_ask_other, 1, __ATOMIC_RELAXED); return FALSE; }
     __atomic_add_fetch(&g_fence_ask_imm, 1, __ATOMIC_RELAXED);
     bool p = rd_fence_pending(f & 0xffffffffull);
-    if (p) __atomic_add_fetch(&g_fence_ask_imm_pending, 1, __ATOMIC_RELAXED);
+    static volatile int64_t since;                 // how long the game polls for the GPU (roughly: one wait at a time)
+    if (p) {
+        __atomic_add_fetch(&g_fence_ask_imm_pending, 1, __ATOMIC_RELAXED);
+        if (!since) since = sl_now();
+    } else if (since) {
+        int64_t t = __atomic_exchange_n(&since, 0, __ATOMIC_RELAXED);
+        if (t) __atomic_add_fetch(&g_sl_us[SL_GAME], sl_now() - t, __ATOMIC_RELAXED);
+    }
     return p ? TRUE : FALSE;
 }
 
@@ -3022,13 +3039,34 @@ static void pw_present(UINT sync) {
 // with what happened in it (pipelines made, uploads, untiled textures, D3D12 resources made) - "[slow]" frames.
 static uint64_t g_ft_last, g_ft_n, g_ft_over, g_ft_over12, g_ft_over20, g_ft_max_us;
 static uint64_t g_ft_pso, g_ft_up, g_ft_unt, g_ft_draws, g_ft_res;
+static void frame_ab(uint64_t us) {
+    static int every = -1;
+    static uint64_t least = 10000;                // <frames>:<draws>: the smallest frames that count
+    if (every < 0) { char v[24]; every = env_get("GUARDIANS_FRAME_AB", v, sizeof v) ? atoi(v) : 0; if (const char *c = every ? strchr(v, ':') : NULL) least = strtoull(c + 1, NULL, 10); }
+    if (every <= 0) return;
+    static uint64_t n, draws, ticks, sum[2], cnt[2], gpu[2];
+    const uint64_t d = G.draws - draws, t = GT.ticks - ticks;
+    draws = G.draws; ticks = GT.ticks;
+    const int at = (int)(n++ % every);
+    if (at >= 8 && us < 30000 && d >= least) { const int s = g_ab != 0; sum[s] += us; gpu[s] += t; cnt[s]++; }   // (the first frames of a turn have work of the other's in flight)
+    if (at == every - 1) {
+        g_ab = !g_ab;
+        if (g_ab && cnt[0] && cnt[1] && GT.freq)
+            hlog("own: A/B: off %.3f ms (the GPU %.3f), on %.3f ms (the GPU %.3f), %llu and %llu frames", sum[0] / 1e3 / cnt[0], gpu[0] * 1e3 / GT.freq / cnt[0],
+                 sum[1] / 1e3 / cnt[1], gpu[1] * 1e3 / GT.freq / cnt[1], (unsigned long long)cnt[0], (unsigned long long)cnt[1]);
+    }
+}
 static void frame_time_note() {
+    static int64_t sl_was[SL_N];
+    double sl[SL_N];
+    for (int k = 0; k < SL_N; k++) { int64_t v = g_sl_us[k]; sl[k] = (double)(v - sl_was[k]) / 1000.0; sl_was[k] = v; }
     LARGE_INTEGER q, f;
     QueryPerformanceCounter(&q);
     QueryPerformanceFrequency(&f);
     uint64_t now = (uint64_t)q.QuadPart;
     if (g_ft_last) {
         uint64_t us = (now - g_ft_last) * 1000000ull / (uint64_t)f.QuadPart;
+        frame_ab(us);
         static int every = -1;                    // GUARDIANS_FPS_LOG=<ms>: the frame rate and the draws a frame, that often
         if (every < 0) { char v[16]; every = env_get("GUARDIANS_FPS_LOG", v, sizeof v) ? atoi(v) : 0; }
         if (every > 0) {
@@ -3053,9 +3091,11 @@ static void frame_time_note() {
             static uint64_t win = ~0ull; static int inwin;          // at most 20 lines per 600 frames
             if (win != G.frames / 600) { win = G.frames / 600; inwin = 0; }
             if (++inwin <= 20)
-                hlog("own: [slow] frame %llu took %.1f ms: pipelines made %llu, uploads %llu, subresources untiled %llu, D3D12 resources made %llu, draws %llu",
+                hlog("own: [slow] frame %llu took %.1f ms: pipelines made %llu, uploads %llu, subresources untiled %llu, D3D12 resources made %llu, draws %llu; "
+                     "ms in it: pipelines %.1f, D3D12 resources %.1f, textures finished for a draw %.1f, waits for the GPU %.1f (ours) %.1f (the game's)",
                      (unsigned long long)G.frames, us / 1000.0, (unsigned long long)(G.pso_made - g_ft_pso), (unsigned long long)(G.uploads - g_ft_up),
-                     (unsigned long long)(G.untiled - g_ft_unt), (unsigned long long)(G.res_made - g_ft_res), (unsigned long long)(G.draws - g_ft_draws));
+                     (unsigned long long)(G.untiled - g_ft_unt), (unsigned long long)(G.res_made - g_ft_res), (unsigned long long)(G.draws - g_ft_draws),
+                     sl[SL_PSO], sl[SL_RES], sl[SL_UNTILE], sl[SL_WAIT], sl[SL_GAME]);
         }
     }
     g_ft_last = now;
@@ -3096,11 +3136,65 @@ static void ctx_scan(GxContext *c, const char *what) {
     }
     hlog("own: %s context %p: %d words written by the game:%s", what, (void *)c, found, found ? line : " none");
 }
+// how busy the PC's processors were since the last line, and with this game: a slow stretch while other programs work is
+// not the engine's
+static void cpu_status(uint64_t frames) {
+    static uint64_t li, lt, lp;
+    FILETIME fi, fk, fu, c, e, pk, pu;
+    auto n = [](const FILETIME &f) { return (uint64_t)f.dwHighDateTime << 32 | f.dwLowDateTime; };
+    if (!GetSystemTimes(&fi, &fk, &fu) || !GetProcessTimes(GetCurrentProcess(), &c, &e, &pk, &pu)) return;
+    uint64_t idle = n(fi), all = n(fk) + n(fu), mine = n(pk) + n(pu);   // (the kernel's time contains the idle time)
+    if (lt && all > lt) {
+        double t = (double)(all - lt);
+        // the graphics card as a whole (NVIDIA's own library, where there is one): another program on it shows as a card
+        // busier than our own time on it accounts for
+        struct Util { unsigned gpu, mem; };
+        static void *dev;
+        static int (*rates)(void *, Util *), (*clock)(void *, int, unsigned *);
+        static bool tried;
+        if (!tried) {
+            tried = true;
+            if (HMODULE m = LoadLibraryExW(L"nvml.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+                auto init = (int (*)())(void *)GetProcAddress(m, "nvmlInit_v2");
+                auto count = (int (*)(unsigned *))(void *)GetProcAddress(m, "nvmlDeviceGetCount_v2");
+                auto get = (int (*)(unsigned, void **))(void *)GetProcAddress(m, "nvmlDeviceGetHandleByIndex_v2");
+                rates = (int (*)(void *, Util *))(void *)GetProcAddress(m, "nvmlDeviceGetUtilizationRates");
+                clock = (int (*)(void *, int, unsigned *))(void *)GetProcAddress(m, "nvmlDeviceGetClockInfo");
+                unsigned k = 0;
+                if (!init || !count || !get || !rates || !clock || init() || count(&k) || k != 1 || get(0, &dev)) dev = NULL;
+            }
+        }
+        char card[64] = "";
+        Util u = {};
+        unsigned mhz = 0;
+        if (dev && !rates(dev, &u) && !clock(dev, 0, &mhz)) snprintf(card, sizeof card, "; the card %u%% busy at %u MHz", u.gpu, mhz);
+        LARGE_INTEGER q, f;
+        QueryPerformanceCounter(&q);
+        QueryPerformanceFrequency(&f);
+        static uint64_t lq, lg, lru, ldu;
+        static int64_t lw, lrw, ldw;
+        const double s = lq ? (double)(q.QuadPart - lq) / (double)f.QuadPart : 10.0, n1 = frames ? (double)frames : 1.0;
+        hlog("own: [perf] %.1f fps; the GPU worked %.2f ms a frame for the game (%.0f%% of the time)%s; the game waited for it %.2f ms a frame; "
+             "processors %.0f%% busy, %.0f%% with the game", frames / s, GT.freq ? (double)(GT.ticks - lg) * 1e3 / GT.freq / n1 : 0.0,
+             GT.freq ? (double)(GT.ticks - lg) * 100.0 / GT.freq / s : 0.0, card, (double)(g_sl_us[SL_GAME] - lw) / 1e3 / n1,
+             100.0 * (1.0 - (double)(idle - li) / t), 100.0 * (double)(mine - lp) / t);
+        static int64_t lpd;
+        const int64_t pd = g_pairs_dropped;
+        hlog("own: [perf] a frame: %.1f MiB of the upload ring, %.0f descriptors; waited for room in them %.2f and %.2f ms; stencil switches saved %.0f",
+             (double)(g_ring_used - lru) / 1048576.0 / n1, (double)(g_desc_used - ldu) / n1, (double)(g_sl_us[SL_RING] - lrw) / 1e3 / n1, (double)(g_sl_us[SL_DESC] - ldw) / 1e3 / n1, (double)(pd - lpd) / n1);
+        lpd = pd;
+        if (g_opc_on > 0) dl_census_log(n1);
+        lru = g_ring_used; ldu = g_desc_used; lrw = g_sl_us[SL_RING]; ldw = g_sl_us[SL_DESC];
+        lq = q.QuadPart; lg = GT.ticks; lw = g_sl_us[SL_GAME];
+    }
+    li = idle; lt = all; lp = mine;
+}
 static DWORD WINAPI status_thread(LPVOID) {
     uint64_t prof_frames = 0;
     for (int i = 1;; i++) {
         Sleep(10000);
         pc_flush();                               // new pipelines to the cache file
+        cpu_status(G.frames - prof_frames);
         qs_dump();
         oq_status();
         prof_log(G.frames - prof_frames);

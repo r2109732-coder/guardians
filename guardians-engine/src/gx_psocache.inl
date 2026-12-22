@@ -7,6 +7,10 @@
 // The first format (pipelines.bin: finished D3D12 descriptions, one engine build's) is still read: each of its pipelines
 // is used when its description is still this engine's, and becomes a recipe then; the file is deleted once all of its
 // pipelines have recipes. GUARDIANS_PSO_CACHE=0: off; GUARDIANS_PSO_THREADS=<n> threads at start (default 6).
+// A new player has no recipes yet: the engine carries a list of the pipelines known from earlier play (pipelines.list,
+// make_pipeline_list.py: the shaders only by their hashes, no game code). The game makes nearly all its shaders while
+// it starts; as they come (pc_seen), the list's pipelines are made ahead too and become recipes ("the list", below).
+// GUARDIANS_PSO_LIST=0: without it; GUARDIANS_PSO_LIST_THREADS=<n> (default: half the logical processors, at least 4).
 // Included by gx_render.inl before gfx_pso.
 static const char PC_MAGIC2[32] = "guardians pipelines 2";       // (zeros after it)
 static const char PC_MAGIC1[] = "guardians pipelines 1 ";          // + the writing build's __DATE__ " " __TIME__
@@ -15,6 +19,7 @@ enum : uint32_t {
     PC_SHDR = 0x52444853, PC_PSOG = 0x474f5350, PC_PSOC = 0x434f5350,   // format 1
     PC_GSH2 = 0x32485347, PC_GLY2 = 0x32594c47, PC_GST2 = 0x32545347,   // format 2: the game's shader / layout / state
     PC_GPS2 = 0x32535047, PC_GCS2 = 0x32534347,                         // ... a graphics / compute recipe
+    PC_GSO2 = 0x324f5347,                                               // ... a geometry shader's stream-output layout
 };
 #pragma pack(push, 1)
 struct PcGfx { uint64_t sh[5], layout, state[3]; uint32_t sample_mask, ptype, nrt, rtf[8], dsf, samples; };
@@ -99,9 +104,23 @@ static uint64_t pc_desc_hash(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &d) {
 }
 
 // ---- recipes written (under PC.lock; the objects once per file)
+// a shader's name in recipes: its original bytecode's hash; one made with stream output: with its layout's
+static uint64_t pc_shader_id(const GxShader *s) { return s->so_hash ? fnv(s->orig_hash, &s->so_hash, 8) | 1 : s->orig_hash; }
 static void pc_put_shader(std::vector<uint8_t> &b, const GxShader *s) {
-    if (!PC.shaders.insert(s->orig_hash).second) return;
-    pc_put(b, (uint32_t)PC_GSH2); pc_put(b, s->orig_hash); pc_put(b, s->stage); pc_put(b, s->orig_len); pc_put(b, s->orig, s->orig_len);
+    if (PC.shaders.insert(s->orig_hash).second) {
+        pc_put(b, (uint32_t)PC_GSH2); pc_put(b, s->orig_hash); pc_put(b, s->stage); pc_put(b, s->orig_len); pc_put(b, s->orig, s->orig_len);
+    }
+    if (!s->so_hash) return;
+    uint64_t id = pc_shader_id(s);
+    if (!PC.shaders.insert(id).second) return;
+    pc_put(b, (uint32_t)PC_GSO2); pc_put(b, id); pc_put(b, s->orig_hash); pc_put(b, s->so_strides, sizeof s->so_strides);
+    pc_put(b, (uint32_t)s->so_nstrides); pc_put(b, (uint32_t)s->so_rast); pc_put(b, (uint32_t)s->so_decl.size());
+    for (size_t i = 0; i < s->so_decl.size(); i++) {
+        const D3D12_SO_DECLARATION_ENTRY &e = s->so_decl[i];
+        uint32_t f[5] = {e.Stream, e.SemanticIndex, e.StartComponent, e.ComponentCount, e.OutputSlot};
+        uint16_t n = (uint16_t)s->so_names[i].size();
+        pc_put(b, f, sizeof f); pc_put(b, n); pc_put(b, s->so_names[i].data(), n);
+    }
 }
 static void pc_put_layout(std::vector<uint8_t> &b, const GxLayout *l) {
     if (!PC.layouts.insert(l->hash).second) return;
@@ -128,7 +147,7 @@ static void pc_note_gfx(uint64_t key, const RState *rs, D3D12_PRIMITIVE_TOPOLOGY
     for (int s = 0; s < 5; s++) {
         const GxShader *x = rs->st[s].shader;
         if (x && !x->orig) return;               // (its original bytes were not readable: no recipe)
-        r.sh[s] = x ? x->orig_hash : 0;
+        r.sh[s] = x ? pc_shader_id(x) : 0;
     }
     const GxState *st[3] = {rs->blend, rs->depth, rs->raster};
     for (int k = 0; k < 3; k++) {
@@ -201,9 +220,11 @@ static bool pc_take(uint64_t key, ID3D12PipelineState **p, bool *null_slot, uint
 // ---- at start
 struct PcLoad {
     struct Sh { uint32_t stage, len; const uint8_t *p; GxShader *obj; };
+    struct So { uint64_t gs; uint32_t strides[4], nstrides, rast; std::vector<D3D11_SO_DECLARATION_ENTRY> e; std::vector<std::string> names; };
     struct Ly { std::vector<D3D11_INPUT_ELEMENT_DESC> e; std::vector<std::string> names; GxLayout *obj; };
     struct St { uint32_t slot, size; const uint8_t *p; GxState *obj; };
     std::unordered_map<uint64_t, Sh> sh;
+    std::unordered_map<uint64_t, So> so;          // (its shader is made from the plain one's bytes, into sh)
     std::unordered_map<uint64_t, Ly> ly;
     std::unordered_map<uint64_t, St> st;
     std::vector<PcGfx> gfx;
@@ -218,8 +239,9 @@ struct PcLoad {
 };
 static PcLoad *g_pcl;
 // pipelines2.bin read (on the device's thread: the objects' hashes are known before the game's first pipeline)
-static void pc_parse2(PcLoad &L) {
-    std::vector<uint8_t> &f = PC.file;
+// (or the list the engine carries: the same records without the shaders' own; mine: this file's, so what is in it is not written again)
+static size_t pc_parse2(PcLoad &L, const uint8_t *data, size_t size, bool mine) {
+    struct { const uint8_t *d; size_t n; const uint8_t *data() const { return d; } size_t size() const { return n; } } f = {data, size};
     size_t p = sizeof PC_MAGIC2, good = p;
     auto get = [&](void *dst, size_t n) { if (p + n > f.size()) { p = f.size() + 1; return false; } memcpy(dst, f.data() + p, n); p += n; return true; };
     while (p + 4 <= f.size()) {
@@ -230,7 +252,26 @@ static void pc_parse2(PcLoad &L) {
             if (!get(&h, 8) || !get(&stage, 4) || !get(&n, 4) || p + n > f.size()) break;
             L.sh[h] = {stage, n, f.data() + p, NULL};
             p += n;
-            PC.shaders.insert(h);
+            if (mine) PC.shaders.insert(h);
+        } else if (tag == PC_GSO2) {
+            uint64_t h = 0; uint32_t ne = 0;
+            PcLoad::So o;
+            if (!get(&h, 8) || !get(&o.gs, 8) || !get(o.strides, sizeof o.strides) || !get(&o.nstrides, 4) || !get(&o.rast, 4) || !get(&ne, 4) ||
+                ne > 512 || o.nstrides > 4) break;
+            o.e.resize(ne);
+            o.names.resize(ne);
+            bool ok = true;
+            for (uint32_t i = 0; i < ne && ok; i++) {
+                uint32_t v[5] = {}; uint16_t n = 0;
+                ok = get(v, sizeof v) && get(&n, 2) && p + n <= f.size();
+                if (!ok) break;
+                o.names[i].assign((const char *)f.data() + p, n);
+                p += n;
+                o.e[i] = {v[0], NULL, v[1], (BYTE)v[2], (BYTE)v[3], (BYTE)v[4]};
+            }
+            if (!ok) break;
+            L.so[h] = std::move(o);
+            if (mine) PC.shaders.insert(h);
         } else if (tag == PC_GLY2) {
             uint64_t h = 0; uint32_t ne = 0;
             if (!get(&h, 8) || !get(&ne, 4) || ne > 64) break;
@@ -251,25 +292,25 @@ static void pc_parse2(PcLoad &L) {
             }
             if (!ok) break;
             L.ly[h] = std::move(y);
-            PC.layouts.insert(h);
+            if (mine) PC.layouts.insert(h);
         } else if (tag == PC_GST2) {
             uint64_t h = 0; uint32_t slot = 0, n = 0;
             if (!get(&h, 8) || !get(&slot, 4) || !get(&n, 4) || n > 264 || p + n > f.size()) break;
             L.st[h] = {slot, n, f.data() + p, NULL};
             p += n;
-            PC.states.insert(h);
+            if (mine) PC.states.insert(h);
         } else if (tag == PC_GPS2) {
             PcGfx r;
             if (!get(&r, sizeof r)) break;
-            if (PC.rids.insert(fnv(0x4750533252454350ull, &r, sizeof r)).second) L.gfx.push_back(r);
+            if (!mine || PC.rids.insert(fnv(0x4750533252454350ull, &r, sizeof r)).second) L.gfx.push_back(r);
         } else if (tag == PC_GCS2) {
             uint64_t h = 0;
             if (!get(&h, 8)) break;
-            if (PC.rids.insert(fnv(0x4353325245435000ull, &h, 8)).second) L.cs.push_back(h);
+            if (!mine || PC.rids.insert(fnv(0x4353325245435000ull, &h, 8)).second) L.cs.push_back(h);
         } else break;
         good = p;
     }
-    PC.file_good = good;
+    return good;
 }
 static void pc_parse1(PcLoad &L) {                // the first format (any build's), for the description check
     std::vector<uint8_t> &f = L.old;
@@ -348,35 +389,19 @@ static int pc_threads() {
     int n = env_get("GUARDIANS_PSO_THREADS", v, sizeof v) ? atoi(v) : 6;
     return n < 1 ? 1 : n > 32 ? 32 : n;
 }
-static void pc_pool_run(size_t n, std::function<void(size_t)> fn) {   // fn(0..n-1) on the threads, this one among them
+static void pc_pool_run(size_t n, std::function<void(size_t)> fn, int threads = 0) {   // fn(0..n-1) on the threads, this one among them
+    if (threads <= 0) threads = pc_threads();
     PcPool q;
     q.next = 0; q.n = n; q.fn = fn;
     std::vector<HANDLE> hs;
-    for (int t = 1; t < pc_threads() && (size_t)t < n; t++) { HANDLE h = CreateThread(NULL, 0, pc_pool_thread, &q, 0, NULL); if (h) hs.push_back(h); }
+    for (int t = 1; t < threads && (size_t)t < n; t++) { HANDLE h = CreateThread(NULL, 0, pc_pool_thread, &q, 0, NULL); if (h) hs.push_back(h); }
     pc_pool_thread(&q);
     if (!hs.empty()) WaitForMultipleObjects((DWORD)hs.size(), hs.data(), TRUE, INFINITE);
     for (HANDLE h : hs) CloseHandle(h);
 }
 static double pc_now() { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return (double)t.QuadPart / f.QuadPart; }
-static DWORD WINAPI pc_thread(void *) {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    PcLoad &L = *g_pcl;
-    double t0 = pc_now();
-    // 1. the game's objects, rebuilt by this engine (the shader rewrite runs on the threads)
-    std::vector<uint64_t> shs;
-    for (auto &kv : L.sh) shs.push_back(kv.first);
-    size_t sh_failed = 0;
-    if (!shs.empty()) {                            // (the first alone: the rewrite's one-time set-up)
-        auto one = [&](size_t i) {
-            PcLoad::Sh &s = L.sh.find(shs[i])->second;
-            void *o = NULL;
-            if (SUCCEEDED(make_shader(NULL, s.stage, s.p, s.len, &o))) s.obj = (GxShader *)o;
-        };
-        one(0);
-        pc_pool_run(shs.size() - 1, [&](size_t i) { one(i + 1); });
-        for (auto &kv : L.sh) if (!kv.second.obj) sh_failed++;
-    }
-    double t1 = pc_now();
+// the layouts and states of a file or list, through this engine
+static void pc_make_small(PcLoad &L) {
     for (auto &kv : L.ly) {
         PcLoad::Ly &y = kv.second;
         for (size_t i = 0; i < y.e.size(); i++) y.e[i].SemanticName = y.names[i].c_str();
@@ -387,68 +412,34 @@ static DWORD WINAPI pc_thread(void *) {
         void *o = NULL;
         if (SUCCEEDED(make_state(NULL, kv.second.slot, kv.second.p, kv.second.size, NULL, &o))) kv.second.obj = (GxState *)o;
     }
-    // 2. each recipe's key, as the game's draws will make it
-    RState *rs = new RState();
-    auto fill = [&](RState *x, const PcGfx &r) {
-        memset((void *)x, 0, sizeof *x);
-        for (int s = 0; s < 5; s++) {
-            if (!r.sh[s]) continue;
-            auto it = L.sh.find(r.sh[s]);
-            if (it == L.sh.end() || !it->second.obj) return false;
-            x->st[s].shader = it->second.obj;
-        }
-        if (r.layout) { auto it = L.ly.find(r.layout); if (it == L.ly.end() || !it->second.obj) return false; x->layout = it->second.obj; }
-        GxState **sp[3] = {&x->blend, &x->depth, &x->raster};
-        for (int k = 0; k < 3; k++) {
-            if (!r.state[k]) continue;
-            auto it = L.st.find(r.state[k]);
-            if (it == L.st.end() || !it->second.obj) return false;
-            *sp[k] = it->second.obj;
-        }
-        x->sample_mask = r.sample_mask;
-        return r.nrt <= 8 && x->st[ST_VS].shader != NULL;
-    };
-    size_t unusable = 0, dup = 0;
-    {
-        std::lock_guard<std::mutex> g(PC.lock);
-        for (size_t i = 0; i < L.gfx.size(); i++) {
-            const PcGfx &r = L.gfx[i];
-            if (!fill(rs, r)) { unusable++; continue; }
-            uint64_t key = gfx_key(rs, (D3D12_PRIMITIVE_TOPOLOGY_TYPE)r.ptype, (const DXGI_FORMAT *)r.rtf, r.nrt, (DXGI_FORMAT)r.dsf, r.samples, false, false);
-            if (!PC.keys.insert(key).second) { dup++; continue; }   // (the game has made it already, or another recipe)
-            PC.ent[key] = {PCE_QUEUED, NULL, false, 0};
-            L.jobs.push_back({key, 0, i});
-        }
-        for (size_t i = 0; i < L.cs.size(); i++) {
-            auto it = L.sh.find(L.cs[i]);
-            if (it == L.sh.end() || !it->second.obj) { unusable++; continue; }
-            uint64_t key = fnv(0xc0ffee, &it->second.obj->hash, 8);
-            if (!PC.keys.insert(key).second) { dup++; continue; }
-            PC.ent[key] = {PCE_QUEUED, NULL, false, 0};
-            L.jobs.push_back({key, 1, i});
-        }
+}
+// a recipe's bindings from the objects made (or seen) so far; false: one is missing
+static bool pc_fill(const PcLoad &L, RState *x, const PcGfx &r) {
+    memset((void *)x, 0, sizeof *x);
+    for (int s = 0; s < 5; s++) {
+        if (!r.sh[s]) continue;
+        auto it = L.sh.find(r.sh[s]);
+        if (it == L.sh.end() || !it->second.obj) return false;
+        x->st[s].shader = it->second.obj;
     }
-    size_t recipe_jobs = L.jobs.size();
-    // 3. the first format's pipelines that no recipe covers (checked against this engine's description when taken)
-    size_t old_n = 0, old_left = 0;
-    bool old_file = pc_read(pc_path1(), L.old) && L.old.size() >= PC_MAGIC1_LEN && !memcmp(L.old.data(), PC_MAGIC1, sizeof PC_MAGIC1 - 1);
-    if (old_file) {
-        pc_parse1(L);
-        std::lock_guard<std::mutex> g(PC.lock);
-        for (size_t i = 0; i < L.olds.size(); i++) {
-            PcLoad::Old *o = L.olds[i];
-            old_n++;
-            if (PC.keys.count(o->key) || PC.ent.count(o->key)) continue;   // a recipe has it
-            old_left++;
-            o->d.pRootSignature = G.rs_gfx;
-            PC.ent[o->key] = {PCE_QUEUED, NULL, o->null_slot, o->compute ? 0 : pc_desc_hash(o->d), true};
-            L.jobs.push_back({o->key, 2, i});
-        }
+    if (r.layout) { auto it = L.ly.find(r.layout); if (it == L.ly.end() || !it->second.obj) return false; x->layout = it->second.obj; }
+    GxState **sp[3] = {&x->blend, &x->depth, &x->raster};
+    for (int k = 0; k < 3; k++) {
+        if (!r.state[k]) continue;
+        auto it = L.st.find(r.state[k]);
+        if (it == L.st.end() || !it->second.obj) return false;
+        *sp[k] = it->second.obj;
     }
-    PC.loaded = 1;                                 // (new recipes may be written from here on)
-    double t2 = pc_now();
-    // 4. the pipelines, on the threads (the game takes one that is ready, waits for one being made, makes one not started)
-    volatile LONG64 made = 0, failed = 0;
+    x->sample_mask = r.sample_mask;
+    return r.nrt <= 8 && x->st[ST_VS].shader != NULL;
+}
+static uint64_t pc_gfx_key(const RState *rs, const PcGfx &r) {   // as the game's draws will make it
+    return gfx_key(rs, (D3D12_PRIMITIVE_TOPOLOGY_TYPE)r.ptype, (const DXGI_FORMAT *)r.rtf, r.nrt, (DXGI_FORMAT)r.dsf, r.samples, false, false);
+}
+static uint64_t pc_cs_key(const GxShader *cs) { return fnv(0xc0ffee, &cs->hash, 8); }
+// L's jobs made on the threads (the game takes one that is ready, waits for one being made, makes one not started).
+// note: each one made becomes a recipe in the cache file too (the list's)
+static void pc_make_jobs(PcLoad &L, int threads, bool note, volatile LONG64 &made, volatile LONG64 &failed) {
     pc_pool_run(L.jobs.size(), [&](size_t j) {
         const PcLoad::Job &job = L.jobs[j];
         {
@@ -460,17 +451,17 @@ static DWORD WINAPI pc_thread(void *) {
         ID3D12PipelineState *ps = NULL;
         bool ns = false;
         HRESULT hr = E_FAIL;
+        RState *x = NULL;
         if (job.kind == 0) {
-            RState *x = new RState();
+            x = new RState();
             const PcGfx &r = L.gfx[job.i];
-            if (fill(x, r)) {
+            if (pc_fill(L, x, r)) {
                 D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
                 GfxDescMem m;
                 gfx_desc(x, (D3D12_PRIMITIVE_TOPOLOGY_TYPE)r.ptype, (const DXGI_FORMAT *)r.rtf, r.nrt, (DXGI_FORMAT)r.dsf, r.samples, false, d, m, 1);
                 ns = !m.ie.empty();
                 hr = G.d3d->CreateGraphicsPipelineState(&d, __uuidof(ID3D12PipelineState), (void **)&ps);
             }
-            delete x;
         } else if (job.kind == 1) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
             d.pRootSignature = G.rs_cs;
@@ -493,9 +484,210 @@ static DWORD WINAPI pc_thread(void *) {
             e.state = ps ? PCE_MADE : PCE_FAILED;
             e.p = ps;
             e.null_slot = ns;
+            if (ps && note && job.kind == 0) {
+                const PcGfx &r = L.gfx[job.i];
+                if (PC.rids.insert(fnv(0x4750533252454350ull, &r, sizeof r)).second) {
+                    for (int s = 0; s < 5; s++) if (x->st[s].shader) pc_put_shader(PC.pending, x->st[s].shader);
+                    if (x->layout) pc_put_layout(PC.pending, x->layout);
+                    const GxState *st[3] = {x->blend, x->depth, x->raster};
+                    for (auto *q : st) if (q) pc_put_state(PC.pending, q);
+                    pc_put(PC.pending, (uint32_t)PC_GPS2); pc_put(PC.pending, r);
+                }
+            } else if (ps && note && job.kind == 1) {
+                uint64_t h = L.cs[job.i];
+                if (PC.rids.insert(fnv(0x4353325245435000ull, &h, 8)).second) {
+                    pc_put_shader(PC.pending, L.sh.find(h)->second.obj);
+                    pc_put(PC.pending, (uint32_t)PC_GCS2); pc_put(PC.pending, h);
+                }
+            }
         }
+        delete x;
         PC.cv.notify_all();
-    });
+    }, threads);
+}
+
+// ---- the list: pipelines known from earlier play, their shaders by hash only (pipelines.list, in the engine's DLL)
+asm(".section .rdata,\"dr\"\n.balign 16\npc_list_data:\n.incbin \"pipelines.list\"\npc_list_end:\n.byte 0\n.text\n");
+extern "C" { extern const uint8_t pc_list_data[] asm("pc_list_data"); extern const uint8_t pc_list_end[] asm("pc_list_end"); }
+static struct {
+    PcLoad *L;                                     // sh: the shaders wanted, obj once the game has made one (held)
+    std::mutex lock;                               // sh's objects
+    volatile LONG seen;                            // wanted shaders the game has made
+    volatile int on;
+} g_list;
+static void pc_list_start() {
+    char v[8];
+    if (env_get("GUARDIANS_PSO_LIST", v, sizeof v) && v[0] == '0') { hlog("own: pipeline list: off (GUARDIANS_PSO_LIST=0)"); return; }
+    size_t n = (size_t)(pc_list_end - pc_list_data);
+    if (n < sizeof PC_MAGIC2 || memcmp(pc_list_data, PC_MAGIC2, sizeof PC_MAGIC2)) { hlog("own: pipeline list: none in this build"); return; }
+    PcLoad *L = new PcLoad();
+    pc_parse2(*L, pc_list_data, n, false);
+    std::vector<PcGfx> gfx;                        // what the cache file lacks
+    std::vector<uint64_t> cs;
+    for (const PcGfx &r : L->gfx) if (!PC.rids.count(fnv(0x4750533252454350ull, &r, sizeof r))) gfx.push_back(r);
+    for (uint64_t h : L->cs) if (!PC.rids.count(fnv(0x4353325245435000ull, &h, 8))) cs.push_back(h);
+    size_t all = L->gfx.size() + L->cs.size();
+    L->gfx.swap(gfx);
+    L->cs.swap(cs);
+    L->sh.clear();
+    for (const PcGfx &r : L->gfx) for (uint64_t h : r.sh) if (h) L->sh[h] = {0, 0, NULL, NULL};
+    for (uint64_t h : L->cs) L->sh[h] = {0, 0, NULL, NULL};
+    hlog("own: pipeline list: %zu pipelines known, %zu not in the cache yet (%zu shaders)", all, L->gfx.size() + L->cs.size(), L->sh.size());
+    if (L->gfx.empty() && L->cs.empty()) { delete L; return; }
+    g_list.L = L;
+    __atomic_store_n(&g_list.on, 1, __ATOMIC_RELEASE);
+}
+static void pc_seen(GxShader *s) {                 // (any thread)
+    if (!__atomic_load_n(&g_list.on, __ATOMIC_ACQUIRE) || !s->orig) return;
+    uint64_t id = pc_shader_id(s);
+    std::lock_guard<std::mutex> g(g_list.lock);
+    if (!g_list.on) return;
+    auto it = g_list.L->sh.find(id);
+    if (it == g_list.L->sh.end() || it->second.obj) return;
+    obj_addref(s);
+    it->second.obj = s;
+    InterlockedIncrement(&g_list.seen);
+}
+static int pc_list_threads() {
+    char v[16];
+    int n = env_get("GUARDIANS_PSO_LIST_THREADS", v, sizeof v) ? atoi(v) : (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) / 2;
+    return n < 4 ? 4 : n > 32 ? 32 : n;
+}
+// (the cache's thread, after the file's recipes) the list's pipelines whose shaders are all there, as the game makes them
+static void pc_list_run() {
+    if (!g_list.on) return;
+    PcLoad &W = *g_list.L;
+    pc_make_small(W);
+    std::vector<char> gdone(W.gfx.size()), cdone(W.cs.size());
+    size_t left = gdone.size() + cdone.size(), dup = 0;
+    volatile LONG64 made = 0, failed = 0;
+    double t0 = 0, busy = 0;
+    LONG at = 0;
+    while (left) {
+        LONG n = g_list.seen;
+        if (n == at) { Sleep(at ? 100 : 20); continue; }
+        at = n;
+        PcLoad L;                                  // this round's: the objects seen so far
+        { std::lock_guard<std::mutex> g(g_list.lock); L.sh = W.sh; }
+        L.ly = W.ly;
+        L.st = W.st;
+        RState *x = new RState();
+        {
+            std::lock_guard<std::mutex> g(PC.lock);
+            for (size_t i = 0; i < W.gfx.size(); i++) {
+                if (gdone[i] || !pc_fill(L, x, W.gfx[i])) continue;
+                gdone[i] = 1; left--;
+                uint64_t key = pc_gfx_key(x, W.gfx[i]);
+                if (!PC.keys.insert(key).second) { dup++; continue; }   // (the game was first)
+                PC.ent[key] = {PCE_QUEUED, NULL, false, 0, false};
+                L.jobs.push_back({key, 0, L.gfx.size()});
+                L.gfx.push_back(W.gfx[i]);
+            }
+            for (size_t i = 0; i < W.cs.size(); i++) {
+                auto it = L.sh.find(W.cs[i]);
+                if (cdone[i] || !it->second.obj) continue;
+                cdone[i] = 1; left--;
+                uint64_t key = pc_cs_key(it->second.obj);
+                if (!PC.keys.insert(key).second) { dup++; continue; }
+                PC.ent[key] = {PCE_QUEUED, NULL, false, 0, false};
+                L.jobs.push_back({key, 1, L.cs.size()});
+                L.cs.push_back(W.cs[i]);
+            }
+        }
+        delete x;
+        if (L.jobs.empty()) continue;
+        double t = pc_now();
+        if (!t0) t0 = t;
+        pc_make_jobs(L, pc_list_threads(), true, made, failed);
+        double e = pc_now();
+        busy += e - t;
+        hlog("own: pipeline list: %zu pipelines made in %.2f s on %d threads; so far %lld made, %lld failed, %zu the game made first, %zu wait for "
+             "shaders the game has not made (%.1f s since the first, %.1f s of them working)", L.jobs.size(), e - t, pc_list_threads(), (long long)made,
+             (long long)failed, dup, left, e - t0, busy);
+    }
+    std::lock_guard<std::mutex> g(g_list.lock);
+    __atomic_store_n(&g_list.on, 0, __ATOMIC_RELEASE);
+    for (auto &kv : W.sh) if (kv.second.obj) obj_release(kv.second.obj);
+    for (auto &kv : W.ly) if (kv.second.obj) obj_release(kv.second.obj);
+    for (auto &kv : W.st) if (kv.second.obj) obj_release(kv.second.obj);
+    delete g_list.L;
+    g_list.L = NULL;
+}
+
+static DWORD WINAPI pc_thread(void *) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    PcLoad &L = *g_pcl;
+    double t0 = pc_now();
+    // 1. the game's objects, rebuilt by this engine (the shader rewrite runs on the threads)
+    std::vector<uint64_t> shs;
+    for (auto &kv : L.sh) shs.push_back(kv.first);
+    size_t sh_failed = 0;
+    if (!shs.empty()) {                            // (the first alone: the rewrite's one-time set-up)
+        auto one = [&](size_t i) {
+            PcLoad::Sh &s = L.sh.find(shs[i])->second;
+            void *o = NULL;
+            if (SUCCEEDED(make_shader(NULL, s.stage, s.p, s.len, &o))) s.obj = (GxShader *)o;
+        };
+        one(0);
+        pc_pool_run(shs.size() - 1, [&](size_t i) { one(i + 1); });
+        for (auto &kv : L.sh) if (!kv.second.obj) sh_failed++;
+    }
+    for (auto &kv : L.so) {                        // those with stream output
+        PcLoad::So &q = kv.second;
+        auto it = L.sh.find(q.gs);
+        if (it == L.sh.end() || !it->second.p) continue;
+        for (size_t i = 0; i < q.e.size(); i++) q.e[i].SemanticName = q.names[i].empty() ? NULL : q.names[i].c_str();
+        PcLoad::Sh s = it->second;
+        void *o = NULL;
+        if (FAILED(dev_create_gs_so(NULL, s.p, s.len, q.e.data(), (UINT)q.e.size(), q.strides, q.nstrides, q.rast, NULL, &o))) continue;
+        s.obj = (GxShader *)o;
+        L.sh[kv.first] = s;
+    }
+    double t1 = pc_now();
+    pc_make_small(L);
+    // 2. each recipe's key, as the game's draws will make it
+    RState *rs = new RState();
+    size_t unusable = 0, dup = 0;
+    {
+        std::lock_guard<std::mutex> g(PC.lock);
+        for (size_t i = 0; i < L.gfx.size(); i++) {
+            if (!pc_fill(L, rs, L.gfx[i])) { unusable++; continue; }
+            uint64_t key = pc_gfx_key(rs, L.gfx[i]);
+            if (!PC.keys.insert(key).second) { dup++; continue; }   // (the game has made it already, or another recipe)
+            PC.ent[key] = {PCE_QUEUED, NULL, false, 0, false};
+            L.jobs.push_back({key, 0, i});
+        }
+        for (size_t i = 0; i < L.cs.size(); i++) {
+            auto it = L.sh.find(L.cs[i]);
+            if (it == L.sh.end() || !it->second.obj) { unusable++; continue; }
+            uint64_t key = pc_cs_key(it->second.obj);
+            if (!PC.keys.insert(key).second) { dup++; continue; }
+            PC.ent[key] = {PCE_QUEUED, NULL, false, 0, false};
+            L.jobs.push_back({key, 1, i});
+        }
+    }
+    size_t recipe_jobs = L.jobs.size();
+    // 3. the first format's pipelines that no recipe covers (checked against this engine's description when taken)
+    size_t old_n = 0, old_left = 0;
+    bool old_file = pc_read(pc_path1(), L.old) && L.old.size() >= PC_MAGIC1_LEN && !memcmp(L.old.data(), PC_MAGIC1, sizeof PC_MAGIC1 - 1);
+    if (old_file) {
+        pc_parse1(L);
+        std::lock_guard<std::mutex> g(PC.lock);
+        for (size_t i = 0; i < L.olds.size(); i++) {
+            PcLoad::Old *o = L.olds[i];
+            old_n++;
+            if (PC.keys.count(o->key) || PC.ent.count(o->key)) continue;   // a recipe has it
+            old_left++;
+            o->d.pRootSignature = G.rs_gfx;
+            PC.ent[o->key] = {PCE_QUEUED, NULL, o->null_slot, o->compute ? 0 : pc_desc_hash(o->d), true};
+            L.jobs.push_back({o->key, 2, i});
+        }
+    }
+    PC.loaded = 1;                                 // (new recipes may be written from here on)
+    double t2 = pc_now();
+    // 4. the pipelines, on the threads
+    volatile LONG64 made = 0, failed = 0;
+    pc_make_jobs(L, 0, false, made, failed);
     double t3 = pc_now();
     // 5. the rebuilt objects go (the pipelines keep what they need); a first-format file whose pipelines all have recipes goes
     for (auto &kv : L.sh) if (kv.second.obj) obj_release(kv.second.obj);
@@ -517,17 +709,31 @@ static DWORD WINAPI pc_thread(void *) {
     L.olds.clear();
     std::vector<uint8_t>().swap(L.old);
     std::vector<uint8_t>().swap(PC.file);         // (the shader bytes were only needed for the rebuild)
-    L.sh.clear(); L.ly.clear(); L.st.clear(); L.gfx.clear(); L.cs.clear(); L.jobs.clear();
+    L.sh.clear(); L.so.clear(); L.ly.clear(); L.st.clear(); L.gfx.clear(); L.cs.clear(); L.jobs.clear();
+    pc_list_run();
     return 0;
 }
 static void pc_start() {
+    {   // GUARDIANS_DRIVER_CACHE=0 (test): this process without Windows' and the driver's shader caches, as on a PC new to the game
+        char v[8];
+        if (env_get("GUARDIANS_DRIVER_CACHE", v, sizeof v) && v[0] == '0') {
+            ID3D12Device9 *d9 = NULL;
+            HRESULT hr = G.d3d->QueryInterface(__uuidof(ID3D12Device9), (void **)&d9);
+            if (SUCCEEDED(hr)) {
+                hr = d9->ShaderCacheControl(D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER | D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CONVERSIONS |
+                                            D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE);
+                d9->Release();
+            }
+            hlog("own: the driver's shader caches off for this run (test): hr=0x%08lx", (unsigned long)hr);
+        }
+    }
     if (!pc_on()) return;
     std::wstring path = pc_path2();
     CreateDirectoryW((std::wstring(g_dir) + L"data\\cache").c_str(), NULL);
     g_pcl = new PcLoad();
     bool have = pc_read(path, PC.file) && PC.file.size() >= sizeof PC_MAGIC2 && !memcmp(PC.file.data(), PC_MAGIC2, sizeof PC_MAGIC2);
     if (have) {
-        pc_parse2(*g_pcl);
+        PC.file_good = pc_parse2(*g_pcl, PC.file.data(), PC.file.size(), true);
         if (PC.file_good < PC.file.size()) {      // a damaged tail (a run that ended mid-write): cut, so new records follow whole ones
             hlog("own: pipeline cache: %zu damaged bytes at the end of the file cut off", PC.file.size() - PC.file_good);
             if (FILE *fp = _wfopen(path.c_str(), L"wb")) { fwrite(PC.file.data(), 1, PC.file_good, fp); fclose(fp); }
@@ -544,6 +750,7 @@ static void pc_start() {
         PC.file.clear();
         hlog("own: pipeline cache: no recipes yet (each pipeline the game needs is kept for the next start)");
     }
+    pc_list_start();
     HANDLE t = CreateThread(NULL, 0, pc_thread, NULL, 0, NULL);
     if (t) CloseHandle(t); else { PC.loaded = 1; }
 }

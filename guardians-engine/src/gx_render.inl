@@ -367,7 +367,7 @@ static struct EmitCache {
     D3D12_PRIMITIVE_TOPOLOGY topo;
     UINT64 tab[16];                               // the graphics root tables set
 } EC;
-// GPU time (GUARDIANS_PROF): a timestamp at each command list's start and end; the sum over the lists the GPU has
+// GPU time (the [perf] line, GUARDIANS_PROF): a timestamp at each command list's start and end; the sum over the lists the GPU has
 // finished is its busy time (the lists run one after another on the one queue)
 static struct GpuTime {
     ID3D12QueryHeap *qh; ID3D12Resource *rb; const uint64_t *rbp; uint64_t freq;
@@ -376,16 +376,18 @@ static struct GpuTime {
 } GT;
 static uint64_t g_ring_bytes;                     // GUARDIANS_PROF: bytes taken from the upload ring
 static void gt_begin(DList *l) {
-    if (!prof_on()) return;
+    static int on = -1;                            // (two timestamps a command list; GUARDIANS_GPU_TIME=0: without)
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_GPU_TIME", v, sizeof v) && v[0] == '0'); }
+    if (!on) return;
     if (!GT.qh) {
         D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 256, 0};
-        if (FAILED(G.d3d->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&GT.qh))) { GT.qh = NULL; g_prof_on = 0; return; }
+        if (FAILED(G.d3d->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), (void **)&GT.qh))) { GT.qh = NULL; on = 0; return; }
         D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
         D3D12_RESOURCE_DESC bd = {};
         bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = 256 * 8; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
         bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if (FAILED(G.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, NULL,
-                                                  __uuidof(ID3D12Resource), (void **)&GT.rb))) { GT.qh->Release(); GT.qh = NULL; return; }
+                                                  __uuidof(ID3D12Resource), (void **)&GT.rb))) { GT.qh->Release(); GT.qh = NULL; on = 0; return; }
         GT.rb->Map(0, NULL, (void **)&GT.rbp);
         G.q->GetTimestampFrequency(&GT.freq);
     }
@@ -438,6 +440,7 @@ static void gfx_retire() {
 static void gfx_wait(uint64_t v) {
     if (G.fence->GetCompletedValue() >= v) { gfx_retire(); return; }
     PROF(PB_WAIT);
+    const SlScope slow(SL_WAIT);
     G.fence->SetEventOnCompletion(v, G.ev);
     WaitForSingleObject(G.ev, 5000);
     gfx_retire();
@@ -540,6 +543,7 @@ static void gfx_wait(uint64_t v);
 // the ring (or the view ring) is full: until the oldest submission is done, its part free again
 static void ring_wait_oldest() {
     if (G.ring_marks.empty()) return;
+    const SlScope room(SL_RING);
     if (G.ring_marks.front().frame == G.frames) {  // this frame's: what its lists copied so far is not used again
         g_snap_frame.clear();
         G.ring_force = true;
@@ -562,6 +566,13 @@ static uint64_t gfx_submit() {
     dw_push(G.list, v, true);                     // played into D3D12, executed, the fence signaled with v
     G.list = NULL;
     for (Gfx::RingMark &m : G.ring_marks) if (m.frame == G.frames) m.fence = v;   // (it may read what those copied)
+    {
+        static uint64_t rh;
+        static uint32_t gh;
+        g_ring_used += G.ring_head >= rh ? G.ring_head - rh : G.ring_cap - rh + G.ring_head;
+        g_desc_used += G.gv_head >= gh ? G.gv_head - gh : G.gv_cap - gh + G.gv_head;
+        rh = G.ring_head; gh = G.gv_head;
+    }
     G.ring_marks.push_back({v, G.ring_head, G.frames});
     G.gv_marks.push_back({v, G.gv_head});
     G.open = false;
@@ -625,6 +636,7 @@ static void gv_make_room(uint32_t need) {
             if (need < t) { G.gv_head = 0; return; }                // wrap: [0, tail) is free
         } else if (h + need < t) return;
         gfx_submit();
+        const SlScope room(SL_DESC);
         if (!G.gv_marks.empty()) gfx_wait(G.gv_marks.front().first);
         else gfx_retire();
     }
@@ -766,6 +778,7 @@ static bool gfx_init(GxDevice *d) {
     // (D3D12_HEAP_TYPE_GPU_UPLOAD, Resizable BAR; the CPU writes it through the BAR). Measured at 1080p 2026-11-24: GPU
     // 9.3 -> 9.0 ms a frame, but the CPU's copies into it slower (63 -> 49 fps): system memory stays the default.
     G.ring_cap = 512ull << 20;
+    { char v[8]; if (env_get("GUARDIANS_RING_MB", v, sizeof v) && atoi(v) >= 256 && atoi(v) <= 3072) G.ring_cap = (uint64_t)atoi(v) << 20; }   // (test)
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
     D3D12_RESOURCE_DESC rd = {};
     rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = G.ring_cap; rd.Height = 1; rd.DepthOrArraySize = 1;
@@ -1344,6 +1357,7 @@ static GpuRes *res_gpu(GxResource *r) {
         if (r->dim >= 2 && r->addr && !g_alias.count(r->addr)) { g_alias[r->addr] = g; g->alias_addr = r->addr; g_alias_gen++; }
         return g;
     }
+    const SlScope slow(SL_RES);
     uint64_t pt_rc = prof_begin();
     if (r->pre && (g->r = pm_take(r, d, init))) {      // made ahead when the game made the texture (done already)
         prof_end(PB_RES_CREATE, pt_rc);
@@ -2626,8 +2640,8 @@ static ID3D12PipelineState *gfx_pso_find(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TY
     uint64_t h = gfx_key(rs, ptype, rtf, nrt, dsf, samples, g_so_on, g_exp_depth_always);
     auto it = G.psos.find(h);
     if (it != G.psos.end()) return it->second;
-    bool plain = !g_so_on && !g_exp_depth_always &&   // (the test switches' pipelines are not kept, nor stream-output ones:
-                 !(rs->st[ST_GS].shader && rs->st[ST_GS].shader->so_hash);   //  a recipe does not carry the layout)
+    bool plain = !g_so_on && !g_exp_depth_always;   // (the test switches' pipelines are not kept)
+    const SlScope slow(SL_PSO);
     ID3D12PipelineState *pre = NULL;
     bool ns = false;
     uint64_t check = 0;
@@ -2727,6 +2741,7 @@ static ID3D12PipelineState *cs_pso(GxShader *cs) {
     uint64_t h = fnv(0xc0ffee, &cs->hash, 8);       // (the bytecode as made for D3D12: nothing else in its description)
     auto it = G.psos.find(h);
     if (it != G.psos.end()) return it->second;
+    const SlScope slow(SL_PSO);
     {
         ID3D12PipelineState *pre = NULL; bool ns = false; uint64_t check = 0;
         if (pc_take(h, &pre, &ns, &check)) { pc_note_cs(h, cs); G.psos[h] = pre; return pre; }
