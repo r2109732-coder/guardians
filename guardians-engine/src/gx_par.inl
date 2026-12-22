@@ -50,7 +50,7 @@ struct PwTargets {
 };
 static const int PW_WHY = 40;
 // What a draw found not ready, for the next batches like this one (par_prepare): they have it done before they begin
-enum { PK_NONE = 0, PK_READ, PK_TARGET, PK_DEPTH, PK_SHIFT, PK_SYNC };
+enum { PK_NONE = 0, PK_READ, PK_TARGET, PK_DEPTH, PK_SHIFT, PK_SYNC, PK_ARGS };
 struct PwMiss { GxResource *r; uint32_t kind, want; uint64_t off, n; };
 struct ParPrep { PwMiss m; uint64_t frame; };
 // What this thread found last, by key: in its own cache. The shared tables behind it are in other cores' caches as often as not
@@ -201,7 +201,7 @@ static inline bool pw_view(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out) {   // v
     const GpuRes *g = v->res->g;
     const GpuView *gv = (const GpuView *)v->gpu;
     if (!(g && g->r && gv && gv->made && gv->for_res == g->r &&
-          gv->lod == (v->kind == 0 ? (v->min_lod > v->res->min_lod ? v->min_lod : v->res->min_lod) : 0.0f))) return false;
+          gv->lod == (v->kind == 0 ? view_lod(v) : 0.0f))) return false;
     *out = gv->h;
     return true;
 }
@@ -547,7 +547,7 @@ static int pw_srv(PW &w, GxView *v, SrvBind &o) {
     if (!pw_clean(g)) {
         // A tiled texture (untile_async): drawn as it is while the workers untile what is new - the job is begun, and its
         // result sent up, right after the batch (par_wanted). Not one with nothing on the GPU yet: that waits (untile_now).
-        if (g->buffer || !r->addr || !r->tile || r->tile == 8 || g->shared || g->gpu_written || !untile_threads_on() || g->sub_up.empty() ||
+        if (g->buffer || !r->addr || !r->tile || r->tile == 8 || g->shared || g->gpu_written || !untile_threads_on() || (g->sub_up.empty() && !g->soft_mip) ||
             (res_bind(r) & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))) return PN_SRV_UP;
         const UntileJob *uj = g->ujob;
         if (!(g->retry_at && G.frames < g->retry_at) && !(uj && !__atomic_load_n(&uj->done, __ATOMIC_ACQUIRE))) {
@@ -555,7 +555,7 @@ static int pw_srv(PW &w, GxView *v, SrvBind &o) {
             if (P.want.empty() || P.want.back() != r) P.want.push_back(r);
         }
     }
-    if (r->dim == 3 && g->ujob && g->sub_up.empty() && !g->gpu_written) return PN_SRV_UNTILE;
+    if (r->dim == 3 && g->ujob && g->sub_up.empty() && !g->soft_mip && !g->gpu_written) return PN_SRV_UNTILE;
     uint32_t want = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if (g == w.t.dg) want |= D3D12_RESOURCE_STATE_DEPTH_READ;
     if (!pw_readable_as(g, want)) { w.miss = {r, PK_READ, want, 0, 0}; return PN_SRV_STATE; }
@@ -867,7 +867,11 @@ static int pw_draw(PW &w, GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT
             const int r = pw_buffer(w, iargs, g_ind_off, g_ind_indexed ? 20 : 16, &va, &n, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
             if (r) return PN_IND;
             if (va >= G.ring_gpu && va < G.ring_gpu + G.ring_cap) { ind_res = G.ring; ind_off = va - G.ring_gpu; }
-            else { ind_res = ag->r; ind_off = g_ind_off; }
+            else if (iargs->own_shared && args_vram_on()) {
+                if (!args_ready(ag)) { w.miss = {iargs, PK_ARGS, 0, 0, 0}; return PN_IND; }
+                ind_res = ag->args;
+                ind_off = g_ind_off;
+            } else { ind_res = ag->r; ind_off = g_ind_off; }
         }
     }
     D3D12_INDEX_BUFFER_VIEW ibv = {};
@@ -1027,6 +1031,8 @@ static void par_prepare(DList *l) {               // (G.lock held, no batch)
             } else if (m.kind == PK_SHIFT) {
                 D3D12_GPU_VIRTUAL_ADDRESS va;
                 if (g->gpu_written && g->shift_epoch != g->wepoch) { res_sync_buffer(l, m.r, m.off, m.n); shift_cbv(l, g, m.off, m.n, &va); }
+            } else if (m.kind == PK_ARGS) {
+                args_local(l, m.r, g);
             } else if (m.kind == PK_SYNC) {
                 g_up_need = m.want;
                 res_upload_q(l, m.r);
@@ -1115,7 +1121,7 @@ static void pw_calls(PW &w, const PwChunk *c) {   // chunk c's bundles, replayed
 // GUARDIANS_PAR_CHECK=1: the batch just recorded, once more through rd_draw, draw by draw against what the threads recorded.
 // The second stream's draws are dropped; what else is in it (a barrier, a copy, descriptors) goes where it belongs, behind the batch.
 static void chk_batch(PW &w) {
-    static uint64_t draws, bad, batches, kinds[12], lines, short_n;
+    static uint64_t draws, bad, soft, batches, kinds[12], lines, short_n;
     std::vector<ChkDraw> again;
     {
         std::lock_guard<std::mutex> lk(G.lock);
@@ -1140,6 +1146,11 @@ static void chk_batch(PW &w) {
         for (size_t i = 0; i < n && i < c->chk.size(); i++) {
             const ChkDraw &x = c->chk[i], &y = again[from + i];
             if (!memcmp(x.h, y.h, sizeof x.h)) continue;
+            if (y.soft) {                         // (resources alone: the textures were as far as they were when the threads drew)
+                ChkDraw z = x;
+                z.h[6] = y.h[6];
+                if (!memcmp(z.h, y.h, sizeof z.h)) { soft++; continue; }
+            }
             bad++;
             char what[256];
             int m = 0;
@@ -1168,8 +1179,8 @@ static void chk_batch(PW &w) {
         char what[300];
         int m = 0;
         for (int q = 0; q < 12; q++) if (kinds[q]) m += snprintf(what + m, sizeof what - m, " %s %llu;", CHK_WHAT[q], (unsigned long long)kinds[q]);
-        hlog("own: par check: %llu batches, %llu draws, %llu not the same (%llu chunks with another number of draws)%s%s", (unsigned long long)batches, (unsigned long long)draws, (unsigned long long)bad,
-             (unsigned long long)short_n, m ? ":" : "", m ? what : "");
+        hlog("own: par check: %llu batches, %llu draws, %llu not the same (%llu chunks with another number of draws), %llu more with a texture that came up in that frame%s%s", (unsigned long long)batches, (unsigned long long)draws, (unsigned long long)bad,
+             (unsigned long long)short_n, (unsigned long long)soft, m ? ":" : "", m ? what : "");
     }
 }
 // chunk c recorded by w; on return its stream is in c, good if par_good still says so in its turn (w.turn: it is)
