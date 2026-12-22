@@ -87,6 +87,11 @@ struct GpuRes {
     std::vector<uint8_t> sub_up;               // tiled textures: subresources on the GPU for contents version sub_up_version
     std::vector<uint64_t> mip_hash;            // GUARDIANS_TEX_AUDIT: per mip, the hash of the tiled bytes that went up (0: none)
     uint32_t sub_up_version = 0;
+    // Only its small mips are up, from this one on, while the workers untile the whole texture (untile_soft; 0: not so): its views
+    // sample no finer one
+    uint8_t soft_mip = 0;
+    uint64_t soft_frame = 0, soft_moved = ~0ull;   // since this frame; the last frame it began or ended (GUARDIANS_PAR_CHECK)
+    std::vector<uint64_t> soft_hash;           // per subresource: what went up that way (compared with the whole one's)
     // Staging buffers the CPU reads (usage STAGING, CPU read): a GPU copy into them is also copied into this readback
     // buffer, and Map(READ) brings it into title memory once that submission is done (rb_fence). The title reads its
     // exposure this way: without it the tone mapper's scale was -inf and the picture black.
@@ -102,6 +107,11 @@ struct GpuRes {
     // Constants the GPU wrote, bound at 4-byte offsets (shift_cbv): 64 copies of the buffer, each 4 bytes further on,
     // so every offset has one where it falls on a 256-byte boundary; made again after the GPU writes it (wepoch)
     uint64_t wepoch = 1, shift_epoch = 0;
+    // A shared draw-argument buffer's bytes in video memory for the draws of one submission (args_local)
+    ID3D12Resource *args = nullptr;
+    D3D12_RESOURCE_STATES args_state = D3D12_RESOURCE_STATE_COMMON;
+    uint64_t args_epoch = 0;
+    uint32_t args_gen = 0;
     // Byte ranges stream output wrote (gx_so.inl) in frame so_frame: the GPU's bytes there, kept out of the CPU page sync.
     // The buffer is not "GPU-written" as a whole: the game's stream-output targets are its per-frame vertex rings,
     // whose other parts the CPU writes every frame.
@@ -194,6 +204,11 @@ struct Gfx {
     bool tier3;                                   // resource binding tier 3: descriptors a shader never reads may stay unwritten
 };
 static Gfx G;
+// the finest mip a texture view may sample: the game's streaming clamps, and the mips that are up (GpuRes::soft_mip)
+static inline float view_lod(const GxView *v) {
+    const float a = v->min_lod > v->res->min_lod ? v->min_lod : v->res->min_lod, b = v->res->g ? (float)v->res->g->soft_mip : 0.0f;
+    return a > b ? a : b;
+}
 // Moved on by everything that can change what a descriptor table already made stands for, or what must happen before the
 // GPU reads through it: a resource leaving a state, contents marked changed, a min LOD, a GPU side made (stage_tables_gfx)
 static volatile uint32_t g_tab_epoch = 1;
@@ -523,7 +538,7 @@ static inline bool chk_on() {
     return g_chk > 0;
 }
 struct ChkPart { const char *what; uint64_t v; };
-struct ChkDraw { uint64_t h[12]; uint64_t vs, ps; };   // (CHK_WHAT)
+struct ChkDraw { uint64_t h[12]; uint64_t vs, ps; bool soft; };   // (CHK_WHAT)
 static std::mutex g_chk_lock;
 struct ChkSrc { uint64_t end, src, lo; };
 static std::map<uint64_t, ChkSrc> g_chk_ring;         // ring offset -> the bytes it was copied from
@@ -1326,6 +1341,7 @@ static GpuRes *res_gpu(GxResource *r) {
                     untile_forget(o);                 // (a job still running copied the old texture's bytes)
                     o->dirty = true;
                     o->sub_up.clear();
+                    o->soft_mip = 0;
                     o->retry_at = 0;
                     g_share_reuploads++;
                 }
@@ -1806,6 +1822,7 @@ static void res_gpu_free(GxResource *r) {
     for (int k = 0; k < 3; k++) if (r->g->rbs[k]) gfx_bury(r->g->rbs[k]);
     if (r->g->twin) gfx_bury(r->g->twin);
     if (r->g->shift) gfx_bury(r->g->shift);
+    if (r->g->args) gfx_bury(r->g->args);
     untile_forget(r->g);
     delete r->g;
     r->g = NULL;
@@ -2124,7 +2141,7 @@ static D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc_of(GxView *v, GpuRes *g) {
     default: d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; d.Texture2D.MipLevels = (UINT)-1; break;
     }
     {
-        float lod = v->min_lod > v->res->min_lod ? v->min_lod : v->res->min_lod;
+        float lod = view_lod(v);
         if (lod > 0.0f) switch (d.ViewDimension) {
         case D3D12_SRV_DIMENSION_TEXTURE1D: d.Texture1D.ResourceMinLODClamp = lod; break;
         case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: d.Texture1DArray.ResourceMinLODClamp = lod; break;
@@ -2178,7 +2195,7 @@ static inline bool view_cpu(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out) {
     const GpuRes *g = v->res->g;
     const GpuView *gv = (const GpuView *)v->gpu;
     if (g && g->r && gv && gv->made && gv->for_res == g->r &&
-        gv->lod == (v->kind == 0 ? (v->min_lod > v->res->min_lod ? v->min_lod : v->res->min_lod) : 0.0f)) { *out = gv->h; return true; }
+        gv->lod == (v->kind == 0 ? view_lod(v) : 0.0f)) { *out = gv->h; return true; }
     return view_cpu_make(v, out);
 }
 static bool view_cpu_make(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out) {
@@ -2187,7 +2204,7 @@ static bool view_cpu_make(GxView *v, D3D12_CPU_DESCRIPTOR_HANDLE *out) {
     if (!g->r) return false;
     GpuView *gv = (GpuView *)v->gpu;
     if (!gv) { gv = new GpuView(); v->gpu = gv; }
-    float lod = v->kind == 0 ? (v->min_lod > v->res->min_lod ? v->min_lod : v->res->min_lod) : 0.0f;
+    float lod = v->kind == 0 ? view_lod(v) : 0.0f;
     if (gv->made && gv->for_res == g->r && gv->lod == lod) { *out = gv->h; return true; }
     if (gv->made) tab_moved_here(); else tab_moved_ready();   // (another descriptor than before / its first)
     if (gv->made) {                               // its resource changed: a new slot (lists not played yet may read the old one)
@@ -3033,6 +3050,39 @@ static ID3D12Resource *depth_shadow(DList *l, GpuRes *g) {
 // heap, a ring; each use goes through COPY_DEST, so a reuse waits for the reads before it)
 static ID3D12Resource *g_cbs;
 static D3D12_RESOURCE_STATES g_cbs_state;
+// The shared draw-argument buffers are system memory, and the GPU's front end read every draw's 20 bytes over PCIe (14000 draws
+// a frame in heavy scenes). The draws read a copy in video memory, made by the GPU once per submission and again after the GPU
+// wrote the buffer. It runs after everything in the submission was recorded, so it has what the CPU wrote for those draws.
+// GUARDIANS_ARGS_VRAM=0: read where they are.
+static volatile int64_t g_args_copies;
+static bool args_vram_on() {
+    static int on = -1;
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_ARGS_VRAM", v, sizeof v) && v[0] == '0'); }
+    return on && g_ab;
+}
+static inline bool args_ready(const GpuRes *g) { return g->args && g->args_epoch == g->wepoch && g->args_gen == G.list_gen; }
+static bool args_local(DList *l, const GxResource *r, GpuRes *g) {
+    if (!r->own_shared || !g || !g->r || !g->shared || !args_vram_on()) return false;
+    if (args_ready(g)) return true;
+    const uint64_t n = g->r->GetDesc().Width;
+    if (!g->args) {
+        D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+        D3D12_RESOURCE_DESC d = {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = n; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1;
+        d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(G.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, NULL, __uuidof(ID3D12Resource),
+                                                  (void **)&g->args))) { g->args = NULL; return false; }
+        g->args_state = D3D12_RESOURCE_STATE_COMMON;
+    }
+    res_barrier(l, g, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    raw_barrier(l, g->args, g->args_state, D3D12_RESOURCE_STATE_COPY_DEST);
+    l->CopyBufferRegion(g->args, 0, g->r, 0, n);
+    raw_barrier(l, g->args, g->args_state, D3D12_RESOURCE_STATE_GENERIC_READ);
+    g->args_epoch = g->wepoch;
+    g->args_gen = G.list_gen;
+    g_args_copies++;
+    return true;
+}
 static uint64_t g_cbs_head;
 static const uint64_t CBS_CAP = 8ull << 20;
 // Constants the GPU wrote, bound at an offset D3D12 cannot bind (not a multiple of 256; Halo's are multiples of 4): the
@@ -3608,7 +3658,7 @@ static void srv_bind(DList *l, GxView *v, SrvBind &o) {
             if (v->res->dim == 3) alias_sync(l, v->res);
             res_upload_q(l, v->res);
             if (v->res->dim == 3 && v->res->g && v->res->g->ujob && v->res->g->sub_up.empty() && !v->res->g->gpu_written &&
-                !untile_now(l, v->res, v->res->g)) {
+                !v->res->g->soft_mip && !untile_now(l, v, v->res, v->res->g)) {
                 // sampled before any of it reached the GPU: its untiling is still on a worker (and over untile_now's budget)
                 g_tex_unready_binds++;
                 static volatile int32_t lg;
@@ -3633,6 +3683,7 @@ static void srv_bind(DList *l, GxView *v, SrvBind &o) {
             D3D12_RESOURCE_STATES want = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if (v->res->g == g_cur_dsv) want |= D3D12_RESOURCE_STATE_DEPTH_READ;   // sampled while bound for depth
             res_barrier(l, v->res->g, want);
+            if (v->res->dim == 3 && !view_cpu(v, &src)) src = G.null_srv;   // (its mips may have come up just now: another clamp)
             o.src = src;
             // looked at again at its next use: a texture still on its way up, or one whose memory another one was written over
             const GpuRes *g = v->res->g;
@@ -3746,6 +3797,14 @@ static void chk_draw(std::vector<ChkDraw> *out, const RState *rs, const EmitCach
     x.h[10] = kmix(kmix(kmix(a, b), cc), (uint64_t)(uint32_t)d << 32 | e);
     if (ind) x.h[10] = kmix(x.h[10], ind == G.ring ? chk_addr(G.ring_gpu + ind_off) : kmix((uint64_t)ind, ind_off));
     x.h[11] = (uint64_t)k;
+    for (int s = 0; s < 5 && !x.soft; s++) {      // one of its textures went from its small mips to the whole of it (or came up) in this frame
+        const GxShader *sh = rs->st[s].shader;
+        for (int q = 0; sh && q < 2; q++) for (uint64_t m = sh->srv_mask[q]; m; m &= m - 1) {
+            const UINT i = q * 64 + (UINT)__builtin_ctzll(m);
+            const GxView *v = i < rs->st[s].srv_count ? rs->st[s].srv[i] : NULL;
+            if (v && v->res && v->res->g && v->res->g->soft_moved == G.frames) x.soft = true;
+        }
+    }
     out->push_back(x);
 }
 static inline void gfx_table(DList *l, UINT root, D3D12_GPU_DESCRIPTOR_HANDLE h) {
@@ -4975,7 +5034,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             D3D12_GPU_VIRTUAL_ADDRESS va; uint64_t n;
             if (buffer_address(l, args, g_ind_off, stride, &va, &n, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)) {
                 if (va >= G.ring_gpu && va < G.ring_gpu + G.ring_cap) { ind_res = G.ring; ind_off = va - G.ring_gpu; }
-                else if (ag && ag->r) { ind_res = ag->r; ind_off = g_ind_off; }
+                else if (ag && ag->r) { ind_res = args_local(l, args, ag) ? ag->args : ag->r; ind_off = g_ind_off; }
             }
         }
         if (!ind_res) return draw_dropped(__LINE__, rs, a);

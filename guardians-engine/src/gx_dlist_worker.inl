@@ -94,7 +94,7 @@ static volatile int64_t g_pairs_dropped;
 static bool pairs_on() {
     static int on = -1;
     if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_STENCIL_PAIRS", v, sizeof v) && v[0] == '0'); }
-    return on && g_ab;
+    return on;
 }
 static bool stencil_back(const uint8_t *a) {      // (a: a DO_BARRIER's payload) single planes from written to readable, nothing else
     const UINT n = *(const UINT *)a;

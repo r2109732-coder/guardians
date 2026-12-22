@@ -3178,10 +3178,11 @@ static void cpu_status(uint64_t frames) {
              "processors %.0f%% busy, %.0f%% with the game", frames / s, GT.freq ? (double)(GT.ticks - lg) * 1e3 / GT.freq / n1 : 0.0,
              GT.freq ? (double)(GT.ticks - lg) * 100.0 / GT.freq / s : 0.0, card, (double)(g_sl_us[SL_GAME] - lw) / 1e3 / n1,
              100.0 * (1.0 - (double)(idle - li) / t), 100.0 * (double)(mine - lp) / t);
-        static int64_t lpd;
+        static int64_t lpd, lac;
         const int64_t pd = g_pairs_dropped;
-        hlog("own: [perf] a frame: %.1f MiB of the upload ring, %.0f descriptors; waited for room in them %.2f and %.2f ms; stencil switches saved %.0f",
-             (double)(g_ring_used - lru) / 1048576.0 / n1, (double)(g_desc_used - ldu) / n1, (double)(g_sl_us[SL_RING] - lrw) / 1e3 / n1, (double)(g_sl_us[SL_DESC] - ldw) / 1e3 / n1, (double)(pd - lpd) / n1);
+        hlog("own: [perf] a frame: %.1f MiB of the upload ring, %.0f descriptors; waited for room in them %.2f and %.2f ms; stencil switches saved %.0f; draw arguments copied %.1f times",
+             (double)(g_ring_used - lru) / 1048576.0 / n1, (double)(g_desc_used - ldu) / n1, (double)(g_sl_us[SL_RING] - lrw) / 1e3 / n1, (double)(g_sl_us[SL_DESC] - ldw) / 1e3 / n1, (double)(pd - lpd) / n1, (double)(g_args_copies - lac) / n1);
+        lac = g_args_copies;
         lpd = pd;
         if (g_opc_on > 0) dl_census_log(n1);
         lru = g_ring_used; ldu = g_desc_used; lrw = g_sl_us[SL_RING]; ldw = g_sl_us[SL_DESC];
@@ -3262,6 +3263,9 @@ static DWORD WINAPI status_thread(LPVOID) {
         hlog("own: streaming: textures finished for a draw that samples them: %llu untiled here, %llu waited for (%.0f ms in all); "
              "sampled before their first untiling finished anyway (over the frame's budget, or still running): %llu",
              (unsigned long long)g_untile_now_jobs, (unsigned long long)g_untile_now_waits, g_untile_now_ms_all, (unsigned long long)g_tex_unready_binds);
+        hlog("own: streaming: textures drawn with their small mips first: %llu (%.1f ms in all); of %llu mips compared with the whole texture's, %llu differ; %llu whole after %.1f frames on average, %llu at most",
+             (unsigned long long)g_soft_n, g_soft_ms, (unsigned long long)g_soft_checked, (unsigned long long)g_soft_differ,
+             (unsigned long long)g_soft_whole, g_soft_whole ? (double)g_soft_frames / g_soft_whole : 0.0, (unsigned long long)g_soft_most);
         hlog("own: streaming: textures made over another one's memory with the same size and format, sent up again: %llu", (unsigned long long)g_share_reuploads);
         hlog("own: constants: %llu windows copied when their list closed, %llu copied early for a write", (unsigned long long)g_cb_late_n,
              (unsigned long long)g_cb_late_taken);
