@@ -2626,8 +2626,7 @@ static ID3D12PipelineState *gfx_pso_find(RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TY
     uint64_t h = gfx_key(rs, ptype, rtf, nrt, dsf, samples, g_so_on, g_exp_depth_always);
     auto it = G.psos.find(h);
     if (it != G.psos.end()) return it->second;
-    bool plain = !g_so_on && !g_exp_depth_always &&   // (the test switches' pipelines are not kept, nor stream-output ones:
-                 !(rs->st[ST_GS].shader && rs->st[ST_GS].shader->so_hash);   //  a recipe does not carry the layout)
+    bool plain = !g_so_on && !g_exp_depth_always;   // (the test switches' pipelines are not kept)
     ID3D12PipelineState *pre = NULL;
     bool ns = false;
     uint64_t check = 0;

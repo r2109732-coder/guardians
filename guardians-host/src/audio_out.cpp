@@ -751,7 +751,14 @@ static HANDLE g_hooked_event;
 static DWORD WINAPI meter_thread(void *) {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     const char *why = NULL;
-    for (int i = 0; i < 750 && (why = hooks_try()) != NULL; i++) Sleep(20);
+    for (int i = 0; i < 750 && (why = hooks_try()) != NULL; i++) {
+        // (a muted run on a PC without a playback device plays nothing: it goes on, and is silenced once a device appears)
+        if (g_silence && !strcmp(why, "no default playback device")) {
+            if (i == 0) hlog("audio: muted run: no playback device now; looked for all the time, silenced as soon as there is one");
+            i = 1;
+        }
+        Sleep(20);
+    }
     if (!why) SetEvent(g_hooked_event);
     if (why) {
         if (g_silence) {

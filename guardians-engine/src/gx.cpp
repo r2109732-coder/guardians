@@ -548,6 +548,9 @@ static BindEv g_bind_ring[64];
 static uint32_t g_bind_n;
 static void bind_note(uint32_t kind, const void *obj, uint64_t ra, uint64_t extra, uint32_t depth);
 static void bind_dump();
+static void pc_seen(GxShader *s);                 // (gx_psocache.inl: a shader the game has made)
+static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *dev, const void *code, SIZE_T len, const void *decl, UINT ndecl, const UINT *strides, UINT nstrides,
+                                                 UINT rast, void *, void **out);
 // the pipeline cache (gx_psocache.inl) rebuilds the game's objects from its recipes with these
 static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T len, void **out);
 static HRESULT make_state(GxDevice *d, uint32_t slot, const void *desc, size_t size, const uint32_t *gcn, void **out);
@@ -1243,8 +1246,14 @@ static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T
     if (out) *out = s; else obj_release(s);
     return S_OK;
 }
-static HRESULT STDMETHODCALLTYPE dev_create_vs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 12, c, n, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_gs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 13, c, n, out); }
+// a shader the game makes: the pipeline list's pipelines that use it can be made ahead now (gx_psocache.inl)
+static HRESULT game_shader(GxDevice *d, uint32_t stage, const void *c, SIZE_T n, void **out) {
+    HRESULT hr = make_shader(d, stage, c, n, out);
+    if (SUCCEEDED(hr) && out && *out) pc_seen((GxShader *)*out);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE dev_create_vs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 12, c, n, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_gs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 13, c, n, out); }
 static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *dev, const void *code, SIZE_T len, const void *decl, UINT ndecl, const UINT *strides, UINT nstrides,
                                                  UINT rast, void *, void **out) {
     if (out) *out = NULL;
@@ -1309,13 +1318,14 @@ static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *dev, const void *cod
         hlog("own: geometry shader %016llx made with stream output: %u entries (first %s%u, slot %u), strides %u %u %u %u, rasterized stream %d",
              (unsigned long long)s->hash, ndecl, ndecl && !s->so_names[0].empty() ? s->so_names[0].c_str() : "-", ndecl ? e[0].SemanticIndex : 0u,
              ndecl ? (unsigned)e[0].OutputSlot : 0u, s->so_strides[0], s->so_strides[1], s->so_strides[2], s->so_strides[3], (int)rast);
+    if (dev) pc_seen(s);                                 // (not the pipeline cache's own)
     if (out) *out = s; else obj_release(s);
     return S_OK;
 }
-static HRESULT STDMETHODCALLTYPE dev_create_ps(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 15, c, n, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_hs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 16, c, n, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_ds(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 17, c, n, out); }
-static HRESULT STDMETHODCALLTYPE dev_create_cs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return make_shader(d, 18, c, n, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_ps(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 15, c, n, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_hs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 16, c, n, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_ds(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 17, c, n, out); }
+static HRESULT STDMETHODCALLTYPE dev_create_cs(GxDevice *d, const void *c, SIZE_T n, void *, void **out) { return game_shader(d, 18, c, n, out); }
 static HRESULT STDMETHODCALLTYPE dev_create_linkage(GxDevice *d, void **out) {
     GxObj *o = new GxObj();
     obj_init(o, d, VT_DEVICECHILD, C_LINKAGE);
