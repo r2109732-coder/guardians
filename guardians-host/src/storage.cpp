@@ -15,6 +15,9 @@
 //   IContainerInfoQueryResult2 {f8a8cdfe}: 0 GetContainerInfo2Async(start, max, &op), 1 GetContainerInfo2Async(&op),
 //     2 GetItemCountAsync(&op); ContainerInfo2 = {String Name, UInt64 TotalSize, String DisplayName,
 //     DateTime LastModifiedTime, Boolean NeedsSync}
+//   IContainerInfoQueryResult, the first version and the query's default interface (what CreateContainerInfoQuery hands
+//     back; version 2 is asked for by its IID): the same three methods, but ContainerInfo = {String Name, UInt32 TotalSize}.
+//     The game lists "Save/ControlsComponent.gs" with it, into 16 bytes of its stack.
 // A blob that is not there: 0x80830008 (as on the console).
 #include "winrt_coll.h"
 #include <map>
@@ -372,6 +375,8 @@ static HRESULT STDMETHODCALLTYPE c_props(void *, void *, void **action) {
 // ContainerInfo2 list (the query's result)
 struct Info { std::wstring name, display; uint64_t size; int64_t modified; };
 struct InfoVec : WObject { std::vector<Info> items; };
+struct CI1 { HSTRING name; uint32_t size; };
+static_assert(sizeof(CI1) == 16, "ContainerInfo");
 struct CI2 { HSTRING name; uint64_t size; HSTRING display; int64_t modified; boolean needs_sync; };
 static WIfaceDesc d_iv = {"IVectorView<ContainerInfo2>", piid(sig_vector_view(SIG_CI2)), 4};
 static void ci2_out(const Info &i, CI2 *o) { *o = CI2{hs_make(i.name.c_str()), i.size, hs_make(i.display.c_str()), i.modified, 0}; }
@@ -391,7 +396,28 @@ static HRESULT STDMETHODCALLTYPE iv_many(void *s, uint32_t start, uint32_t cap, 
     *got = n;
     return S_OK;
 }
+// the same list for the first version of the query: 16-byte entries
+static const char *SIG_CI1 = "struct(Windows.Xbox.Storage.ContainerInfo;string;u4)";
+static WIfaceDesc d_iv1 = {"IVectorView<ContainerInfo>", piid(sig_vector_view(SIG_CI1)), 4};
+static void ci1_out(const Info &i, CI1 *o) { o->name = hs_make(i.name.c_str()); o->size = i.size > UINT32_MAX ? UINT32_MAX : (uint32_t)i.size; }
+static HRESULT STDMETHODCALLTYPE iv1_at(void *s, uint32_t i, CI1 *o) {
+    InfoVec *v = wobj<InfoVec>(s);
+    if (!o) return E_POINTER;
+    if (i >= v->items.size()) return E_BOUNDS;
+    ci1_out(v->items[i], o);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE iv1_index(void *, CI1, uint32_t *i, boolean *found) { *i = 0; *found = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE iv1_many(void *s, uint32_t start, uint32_t cap, CI1 *items, uint32_t *got) {
+    InfoVec *v = wobj<InfoVec>(s);
+    uint32_t n = 0;
+    for (uint32_t i = start; i < v->items.size() && n < cap; i++, n++) ci1_out(v->items[i], &items[n]);
+    *got = n;
+    return S_OK;
+}
 struct Query : WObject { Space *space; std::wstring prefix; ~Query() override { wrelease(space); } };
+// version 1's IID is not known (the game never asks for it by IID): any unknown IID gets it, as the first interface
+static WIfaceDesc d_query1 = {"IContainerInfoQueryResult", GUID{}, 3};
 static WIfaceDesc d_query = {"IContainerInfoQueryResult2", wguid("f8a8cdfe-1d10-42a5-b01e-41718e183ca9"), 3};
 static std::vector<Info> list_containers(Query *q) {
     std::vector<Info> v;
@@ -415,7 +441,7 @@ static std::vector<Info> list_containers(Query *q) {
     FindClose(h);
     return v;
 }
-static HRESULT STDMETHODCALLTYPE q_get(void *s, uint32_t start, uint32_t max, void **op) {
+static HRESULT query_list(void *s, uint32_t start, uint32_t max, void **op, int version) {
     if (!op) return E_POINTER;
     std::lock_guard<std::recursive_mutex> g(g_lock);
     std::vector<Info> all = list_containers(wobj<Query>(s));
@@ -425,13 +451,16 @@ static HRESULT STDMETHODCALLTYPE q_get(void *s, uint32_t start, uint32_t max, vo
     for (uint32_t i = start; i < all.size() && (max == 0 || v->items.size() < max); i++) v->items.push_back(all[i]);
     std::string names;
     for (auto &i : v->items) names += " " + narrow(i.name) + " (" + std::to_string(i.size) + " B)";
-    hlog("storage: containers \"%s*\" asked for (from %u, at most %u): %zu of %zu:%s", narrow(wobj<Query>(s)->prefix).c_str(), start, max, v->items.size(), all.size(), names.c_str());
-    wadd(v, d_iv);
-    *op = wdefault(make_async_op(piid(sig_async_op(sig_vector_view(SIG_CI2))), ELEM_OBJECT, (uint64_t)wdefault(v), S_OK, "container query"));
+    hlog("storage: containers \"%s*\" asked for (version %d, from %u, at most %u): %zu of %zu:%s", narrow(wobj<Query>(s)->prefix).c_str(), version, start, max, v->items.size(), all.size(), names.c_str());
+    wadd(v, version == 1 ? d_iv1 : d_iv);
+    *op = wdefault(make_async_op(piid(sig_async_op(sig_vector_view(version == 1 ? SIG_CI1 : SIG_CI2))), ELEM_OBJECT, (uint64_t)wdefault(v), S_OK, "container query"));
     wrelease(v);
     return S_OK;
 }
-static HRESULT STDMETHODCALLTYPE q_get_all(void *s, void **op) { return q_get(s, 0, 0, op); }
+static HRESULT STDMETHODCALLTYPE q_get(void *s, uint32_t start, uint32_t max, void **op) { return query_list(s, start, max, op, 2); }
+static HRESULT STDMETHODCALLTYPE q_get_all(void *s, void **op) { return query_list(s, 0, 0, op, 2); }
+static HRESULT STDMETHODCALLTYPE q1_get(void *s, uint32_t start, uint32_t max, void **op) { return query_list(s, start, max, op, 1); }
+static HRESULT STDMETHODCALLTYPE q1_get_all(void *s, void **op) { return query_list(s, 0, 0, op, 1); }
 static HRESULT STDMETHODCALLTYPE q_count(void *s, void **op) {
     if (!op) return E_POINTER;
     std::lock_guard<std::recursive_mutex> g(g_lock);
@@ -482,6 +511,7 @@ static HRESULT STDMETHODCALLTYPE sp_query(void *s, HSTRING prefix, void **v) {
     q->space = wobj<Space>(s);
     waddref(q->space);
     q->prefix = hs_str(prefix);
+    wadd(q, d_query1);                                   // first: the default interface
     wadd(q, d_query);
     *v = wdefault(q);
     return S_OK;
@@ -500,6 +530,8 @@ static Space *space_for(bool machine) {
                         {5, (void *)sp_query}, {6, (void *)sp_quota}};
         d_cont.impl = {{0, (void *)c_name}, {1, (void *)c_space}, {2, (void *)c_submit}, {3, (void *)c_read}, {4, (void *)c_get}, {5, (void *)c_props}};
         d_cont2.impl = {{0, (void *)c_submit2}};
+        d_query1.impl = {{0, (void *)q1_get}, {1, (void *)q1_get_all}, {2, (void *)q_count}};
+        d_iv1.impl = {{0, (void *)iv1_at}, {1, (void *)iv_size}, {2, (void *)iv1_index}, {3, (void *)iv1_many}};
         d_query.impl = {{0, (void *)q_get}, {1, (void *)q_get_all}, {2, (void *)q_count}};
         d_iv.impl = {{0, (void *)iv_at}, {1, (void *)iv_size}, {2, (void *)iv_index}, {3, (void *)iv_many}};
         d_buf.impl = {{0, (void *)buf_cap}, {1, (void *)buf_len}, {2, (void *)buf_set_len}};
