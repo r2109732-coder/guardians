@@ -267,6 +267,7 @@ static bool untile_now(DList *l, GxResource *r, GpuRes *g) {
     if (!j || (run_budget <= 0 && wait_budget <= 0)) return false;
     if (!__atomic_load_n(&j->done, __ATOMIC_ACQUIRE)) {
         if (g_untile_now_frame != G.frames) { g_untile_now_frame = G.frames; g_untile_now_ms = 0; g_untile_wait_ms = 0; }
+        const SlScope slow(SL_UNTILE);
         double t0 = now_s();
         bool mine = false, queued = false;
         {

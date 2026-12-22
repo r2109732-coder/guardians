@@ -14,6 +14,26 @@ static const char *const PROF_NAMES[PB_N] = {
     "buffer-sync", "snapshot", "readback", "present", "untile-put", "targets", "buffer-upload", "linear-tex-upload", "worker-play", "worker-execute", "worker-present", "resource-create", "copiers",
 };
 static int g_prof_on = -1;
+// always on: what a slow frame's [slow] line says it was (rare, long things only; microseconds, summed over the threads that
+// draw), and how long the game polled a fence the GPU had not reached
+enum { SL_PSO, SL_RES, SL_WAIT, SL_UNTILE, SL_GAME, SL_RING, SL_DESC, SL_N };   // (the last two: the part of SL_WAIT for room in a ring)
+static volatile int64_t g_sl_us[SL_N];
+static inline int64_t sl_now() {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER q;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&q);
+    return (int64_t)((double)q.QuadPart * 1e6 / (double)f.QuadPart);
+}
+struct SlScope {
+    int k; int64_t t;
+    explicit SlScope(int k_) : k(k_), t(sl_now()) {}
+    ~SlScope() { __atomic_add_fetch(&g_sl_us[k], sl_now() - t, __ATOMIC_RELAXED); }
+};
+// GUARDIANS_FRAME_AB=<frames> (test): the change under test (g_ab) on and off in turn, that many frames each, and the two
+// frame times compared (frames of 10000 draws or more): other programs' load falls on both
+static volatile int32_t g_ab = 1;
+static uint64_t g_ring_used, g_desc_used;         // taken from the upload ring (bytes) and the descriptor ring, at each submission
 static uint64_t g_up_bytes[2];                    // whole buffers / linear textures uploaded (bytes)
 static uint64_t g_nbar_tr, g_nbar_uav, g_ncopies;   // barriers recorded (transitions, UAV) and copies, for the GPU line
 static uint64_t g_ncp[6];                          // copies by origin: page sync, twin, constants at odd offsets, uploads, depth shadow, other

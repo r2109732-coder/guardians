@@ -27,15 +27,126 @@ static volatile int64_t g_dw_late_bytes, g_dw_late_n;                  // GUARDI
 static uint64_t g_bb_frame;                       // the game's frame the back-buffer copy being played shows (worker thread)
 
 static void dw_wait_presented(uint64_t n);          // until the n-th present is done
+#include <map>
+#include <tuple>
+// GUARDIANS_OP_CENSUS=1 (test): the calls of each kind a frame, and those that set what was already set in the list
+static volatile int64_t g_opc[64], g_ops[64];
+static int g_opc_on = -1;
+static std::map<std::tuple<int, uint32_t, uint32_t, uint64_t, uint32_t>, uint64_t> g_opc_bar;   // kind, states, size (width<<32|height), what came just before it
+static std::mutex g_opc_lock;
+static void dl_census(const DList *d) {
+    uint32_t prev = 0;
+    int64_t n[64] = {}, s[64] = {};
+    const uint8_t *was[64] = {}, *tab[16] = {};
+    for (const uint8_t *p = d->b.data(), *end = p + d->n; p < end;) {
+        const uint16_t op = *(const uint16_t *)p;
+        const uint32_t bytes = *(const uint32_t *)(p + 4);
+        const uint8_t **w = op == DO_GFXTABLE && *(const uint32_t *)(p + 8) < 16 ? &tab[*(const uint32_t *)(p + 8)] : &was[op & 63];
+        n[op & 63]++;
+        if (op == DO_BARRIER) {
+            const D3D12_RESOURCE_BARRIER *b = (const D3D12_RESOURCE_BARRIER *)(p + 16);
+            std::lock_guard<std::mutex> g(g_opc_lock);
+            for (UINT i = 0; i < *(const UINT *)(p + 8); i++) {
+                ID3D12Resource *r = b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION ? b[i].Transition.pResource : b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_UAV ? b[i].UAV.pResource : b[i].Aliasing.pResourceAfter;
+                D3D12_RESOURCE_DESC rd = {};
+                if (r) rd = r->GetDesc();
+                const bool tr = b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                g_opc_bar[{(int)b[i].Type, tr ? b[i].Transition.StateBefore : 0, tr ? b[i].Transition.StateAfter : 0, rd.Width << 32 | rd.Height, i ? 99 : prev}]++;
+            }
+        }
+        if (op != DO_BARRIER) prev = op;
+        if (*w && *(const uint32_t *)(*w + 4) == bytes && !memcmp(*w + 8, p + 8, bytes)) s[op & 63]++;
+        *w = p;
+        if (op == DO_GFXRS || op == DO_HEAPS) memset(tab, 0, sizeof tab);
+        p += 8 + ((bytes + 7) & ~7u);
+    }
+    for (int i = 0; i < 64; i++) if (n[i]) { __atomic_add_fetch(&g_opc[i], n[i], __ATOMIC_RELAXED); __atomic_add_fetch(&g_ops[i], s[i], __ATOMIC_RELAXED); }
+}
+static void dl_census_log(double frames) {
+    static const char *const nm[] = {"", "barrier", "copybuf", "copytex", "copyres", "endq", "beginq", "resolveq", "gfxtable", "cstable", "gfxrs", "csrs", "pso", "dispatch",
+        "execind", "marker", "sotargets", "vbs", "ib", "topo", "draw", "drawidx", "clearrtv", "cleardsv", "clearuav", "cs32", "viewports", "scissors", "stencil", "blend", "omrt",
+        "heaps", "bbcopy", "bbclear", "mkcbv", "mksrv", "mkuav", "copydesc", "memcpy", "pred"};
+    static int64_t ln[64], ls[64];
+    char t[1500];
+    int m = 0;
+    t[0] = 0;
+    for (int i = 1; i < 40 && m < 1400; i++) {
+        const int64_t a = g_opc[i], b = g_ops[i];
+        if (a - ln[i] > frames / 10) m += snprintf(t + m, sizeof t - m, " %s %.0f (%.0f);", nm[i], (a - ln[i]) / frames, (b - ls[i]) / frames);
+        ln[i] = a; ls[i] = b;
+    }
+    hlog("own: calls a frame (already set):%s", t);
+    std::lock_guard<std::mutex> g(g_opc_lock);
+    std::vector<std::pair<uint64_t, decltype(g_opc_bar)::key_type>> v;
+    for (auto &x : g_opc_bar) v.push_back({x.second, x.first});
+    std::sort(v.rbegin(), v.rend());
+    for (size_t i = 0; i < v.size() && i < 24; i++) {
+        const auto &[k, a, b, sz, pr] = v[i].second;
+        hlog("own: barriers: %.1f a frame: type %d, %x -> %x, %llux%u, after %s", v[i].first / frames, k, a, b, (unsigned long long)(sz >> 32), (uint32_t)sz, pr == 99 ? "another" : nm[pr]);
+    }
+    g_opc_bar.clear();
+}
+// A draw with read-only depth and a written stencil has its stencil plane made writable before it and readable after it (rd_draw,
+// pw_draw); the next such draw does the same: 150-380 pairs a frame on the 4K depth buffer, and each one stops the GPU until
+// everything before it is done. "Readable again" waits here for the next call that could notice; when that is the same planes
+// made writable, neither happens. GUARDIANS_STENCIL_PAIRS=0: every one, as recorded.
+static volatile int64_t g_pairs_dropped;
+static bool pairs_on() {
+    static int on = -1;
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_STENCIL_PAIRS", v, sizeof v) && v[0] == '0'); }
+    return on && g_ab;
+}
+static bool stencil_back(const uint8_t *a) {      // (a: a DO_BARRIER's payload) single planes from written to readable, nothing else
+    const UINT n = *(const UINT *)a;
+    const D3D12_RESOURCE_BARRIER *b = (const D3D12_RESOURCE_BARRIER *)(a + 8);
+    for (UINT i = 0; i < n; i++)
+        if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || b[i].Flags || b[i].Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+            b[i].Transition.StateBefore != D3D12_RESOURCE_STATE_DEPTH_WRITE || !(b[i].Transition.StateAfter & D3D12_RESOURCE_STATE_DEPTH_READ)) return false;
+    return n > 0;
+}
+static bool stencil_undone(const uint8_t *a, const uint8_t *was) {   // a puts back exactly what was changed
+    const UINT n = *(const UINT *)a;
+    if (n != *(const UINT *)was) return false;
+    const D3D12_RESOURCE_BARRIER *b = (const D3D12_RESOURCE_BARRIER *)(a + 8), *w = (const D3D12_RESOURCE_BARRIER *)(was + 8);
+    for (UINT i = 0; i < n; i++)
+        if (b[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || b[i].Flags || b[i].Transition.pResource != w[i].Transition.pResource ||
+            b[i].Transition.Subresource != w[i].Transition.Subresource || b[i].Transition.StateBefore != w[i].Transition.StateAfter ||
+            b[i].Transition.StateAfter != w[i].Transition.StateBefore) return false;
+    return true;
+}
+static inline bool only_sets(uint16_t op) {       // no work for the GPU: bindings, and descriptors the CPU writes
+    switch (op) {
+    case DO_GFXTABLE: case DO_GFXRS: case DO_PSO: case DO_VBS: case DO_IB: case DO_TOPO: case DO_VIEWPORTS: case DO_SCISSORS: case DO_STENCIL: case DO_BLEND:
+    case DO_OMRT: case DO_HEAPS: case DO_MARKER: case DO_MKCBV: case DO_MKSRV: case DO_MKUAV: case DO_COPYDESC: case DO_MEMCPY: return true;
+    }
+    return false;
+}
 static void dl_play(const DList *d, ID3D12GraphicsCommandList *l, uint64_t presents) {
+    if (__builtin_expect(g_opc_on, 0)) {
+        if (g_opc_on < 0) { char v[8]; g_opc_on = env_get("GUARDIANS_OP_CENSUS", v, sizeof v) && v[0] == '1'; }
+        if (g_opc_on) dl_census(d);
+    }
+    const bool once = true, pairs = pairs_on();
+    const uint8_t *back = NULL;                   // planes to be made readable again, not done yet
+    int64_t dropped = 0;
+    auto put_back = [&] { l->ResourceBarrier(*(const UINT *)back, (const D3D12_RESOURCE_BARRIER *)(back + 8)); back = NULL; };
+    D3D12_VERTEX_BUFFER_VIEW vb[32];              // the vertex buffers set in this part so far (vb_set: which)
+    uint32_t vb_set = 0;
+    const D3D12_INDEX_BUFFER_VIEW *ib = NULL;     // the index buffer (in d)
     const uint8_t *p = d->b.data(), *end = p + d->n;
     while (p < end) {
         uint16_t op = *(const uint16_t *)p;
         uint32_t bytes = *(const uint32_t *)(p + 4);
         const uint8_t *a = p + 8;
         p += 8 + ((bytes + 7) & ~7u);
+        if (back && !only_sets(op)) {
+            if (op == DO_BARRIER && stencil_undone(a, back)) { back = NULL; dropped++; continue; }
+            put_back();
+        }
         switch (op) {
-        case DO_BARRIER: l->ResourceBarrier(*(const UINT *)a, (const D3D12_RESOURCE_BARRIER *)(a + 8)); break;
+        case DO_BARRIER:
+            if (pairs && stencil_back(a)) { back = a; break; }
+            l->ResourceBarrier(*(const UINT *)a, (const D3D12_RESOURCE_BARRIER *)(a + 8)); break;
         case DO_COPYBUF: { const DList::CopyBuf *c = (const DList::CopyBuf *)a; l->CopyBufferRegion(c->d, c->doff, c->s, c->soff, c->n); break; }
         case DO_COPYTEX: { const DList::CopyTex *c = (const DList::CopyTex *)a; l->CopyTextureRegion(&c->d, c->x, c->y, c->z, &c->s, c->has_box ? &c->box : NULL); break; }
         case DO_COPYRES: { const DList::CopyRes *c = (const DList::CopyRes *)a; l->CopyResource(c->d, c->s); break; }
@@ -56,8 +167,24 @@ static void dl_play(const DList *d, ID3D12GraphicsCommandList *l, uint64_t prese
             l->SOSetTargets(*(const UINT *)a, k == ~0u ? 0 : k, k == ~0u ? NULL : (const D3D12_STREAM_OUTPUT_BUFFER_VIEW *)(a + 8));
             break;
         }
-        case DO_VBS: l->IASetVertexBuffers(*(const UINT *)a, *(const UINT *)(a + 4), (const D3D12_VERTEX_BUFFER_VIEW *)(a + 8)); break;
-        case DO_IB: l->IASetIndexBuffer((const D3D12_INDEX_BUFFER_VIEW *)a); break;
+        case DO_VBS: {
+            // (most draws bind the buffers the one before them did: the GPU's front end takes every call, needed or not)
+            const UINT at = *(const UINT *)a, k = *(const UINT *)(a + 4);
+            const D3D12_VERTEX_BUFFER_VIEW *v = (const D3D12_VERTEX_BUFFER_VIEW *)(a + 8);
+            if (once && k && at + k <= 32) {
+                const uint32_t mask = (uint32_t)(((1ull << k) - 1) << at);
+                if ((vb_set & mask) == mask && !memcmp(vb + at, v, k * sizeof *v)) break;
+                memcpy((void *)(vb + at), v, k * sizeof *v);
+                vb_set |= mask;
+            }
+            l->IASetVertexBuffers(at, k, v);
+            break;
+        }
+        case DO_IB:
+            if (once && ib && !memcmp(ib, a, sizeof *ib)) break;
+            ib = (const D3D12_INDEX_BUFFER_VIEW *)a;
+            l->IASetIndexBuffer(ib);
+            break;
         case DO_TOPO: l->IASetPrimitiveTopology(*(const D3D12_PRIMITIVE_TOPOLOGY *)a); break;
         case DO_DRAW: { const DList::Draw *x = (const DList::Draw *)a; l->DrawInstanced(x->a, x->b, x->c, (UINT)x->d); break; }
         case DO_DRAWIDX: { const DList::Draw *x = (const DList::Draw *)a; l->DrawIndexedInstanced(x->a, x->b, x->c, x->d, x->e); break; }
@@ -112,6 +239,8 @@ static void dl_play(const DList *d, ID3D12GraphicsCommandList *l, uint64_t prese
         default: break;
         }
     }
+    if (back) put_back();
+    if (dropped) __atomic_add_fetch(&g_pairs_dropped, dropped, __ATOMIC_RELAXED);
 }
 
 // The copiers: the title's vertex and index bytes copied into the upload ring on threads of their own, as the draws are
