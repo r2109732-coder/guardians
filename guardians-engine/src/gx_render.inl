@@ -5703,11 +5703,13 @@ static void stencil_dots(DList *l, GxResource *r) {
     l->CopyTextureRegion(&dl, 0, 0, 0, &sl, NULL);
     g->dots_in = g->r;
 }
+static uint64_t g_depth_frame = ~0ull;            // the last frame that cleared a depth buffer (a 3D picture)
 static void rd_clear_dsv(GxContext *c, GxView *v, UINT flags, float depth, UINT8 stencil) {
     const ParStop stop;
     lc_break(2);
     if (!ctx_live(c) || !v) return;
     std::lock_guard<std::mutex> lk(G.lock);
+    g_depth_frame = G.frames;
     DList *l = gfx_list();
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!l || !view_cpu(v, &h)) return;
@@ -6167,6 +6169,22 @@ static bool rd_present_clear(const float c[4]) {
     return true;
 }
 volatile uint64_t g_frame_draws;                   // draws in the last presented frame (guardians_frame_draws)
+// The first 3D picture after a loading screen is not shown; the last loading picture stays one frame longer. The game draws
+// it before the scene's camera is in place and before its own black cover for the fade is up (the start screen: a flat blue
+// piece of a planet, seen from the middle of the map). The game means it for one frame; here the next frame is the one that
+// gets the scene's textures and pipelines, so it stood for 0.3 s (2026-12-22). GUARDIANS_FIRST_PICTURE=1 shows it.
+static bool first_picture() {
+    static int on = -1;
+    static uint64_t last;
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_FIRST_PICTURE", v, sizeof v) && v[0] == '1'); }
+    if (g_depth_frame != G.frames) return false;
+    const bool first = G.frames - last > 8;
+    last = G.frames;
+    if (!first || !on) return false;
+    static int said;
+    if (said++ < 40) hlog("own: frame %llu: the first 3D picture after loading, not shown", (unsigned long long)G.frames);
+    return true;
+}
 static bool rd_present_copy(ID3D12Resource *bb) {
     const ParStop stop;
     if (g_reupload < 0) { char v[8]; g_reupload = env_get("GUARDIANS_REUPLOAD", v, sizeof v) && v[0] == '1'; if (g_reupload) hlog("own: GUARDIANS_REUPLOAD: large buffers uploaded every frame"); }
@@ -6178,7 +6196,9 @@ static bool rd_present_copy(ID3D12Resource *bb) {
     l = gfx_list();
     gp_frame_end(l);
     bool pass = out_ready(bb);
-    if (pass) out_pass(l, G.last_sc);
+    const bool hold = first_picture() && pass && OPASS.tex;   // (OPASS.tex holds the last picture shown)
+    if (hold) {}
+    else if (pass) out_pass(l, G.last_sc);
     else res_barrier(l, G.last_sc->g, D3D12_RESOURCE_STATE_COPY_SOURCE);
     l->BackbufferCopy(pass ? OPASS.tex : G.last_sc->g->r, G.frames);   // into the back buffer current when it is played
     fsl_frame_end(G.frames);                      // (GUARDIANS_LUMA: this frame's shaders kept for the flash report)
