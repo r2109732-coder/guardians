@@ -906,17 +906,20 @@ static int pw_draw(PW &w, GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT
             for (UINT i = 0; i < t.nrt; i++) { E.rtv[i] = t.rtv[i]; E.rtv_res[i] = t.res[i]; }
         }
     }
-    if (rs->nvp && (E.nvp != rs->nvp || memcmp(E.vp, rs->vp, rs->nvp * sizeof(D3D12_VIEWPORT)))) {
-        l->RSSetViewports(rs->nvp, rs->vp);
+    const int larger = t.has_ds && t.dg ? t.dg->scale : 1;       // into a live shadow map (gx_shadowres.inl)
+    D3D12_VIEWPORT lvp[16];
+    const D3D12_VIEWPORT *vp = shadow_vp((const D3D12_VIEWPORT *)rs->vp, rs->nvp, larger, lvp);
+    if (rs->nvp && (E.nvp != rs->nvp || memcmp(E.vp, vp, rs->nvp * sizeof(D3D12_VIEWPORT)))) {
+        l->RSSetViewports(rs->nvp, vp);
         E.nvp = rs->nvp;
-        memcpy(E.vp, rs->vp, rs->nvp * sizeof(D3D12_VIEWPORT));
+        memcpy(E.vp, vp, rs->nvp * sizeof(D3D12_VIEWPORT));
     }
     {
         const bool scissor = rs->raster && ((const D3D11_RASTERIZER_DESC *)rs->raster->desc)->ScissorEnable;
         D3D12_RECT full[16];
         const D3D12_RECT *sc;
         UINT n;
-        if (scissor && rs->nsc) { sc = (const D3D12_RECT *)rs->sc; n = rs->nsc; }
+        if (scissor && rs->nsc) { n = rs->nsc; sc = shadow_sc((const D3D12_RECT *)rs->sc, n, larger, full); }
         else {
             n = rs->nvp ? rs->nvp : 1;
             for (UINT i = 0; i < n; i++) full[i] = {0, 0, 16384, 16384};

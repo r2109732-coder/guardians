@@ -226,6 +226,8 @@ static HMODULE engine_dll() {
     static HMODULE h;
     if (!h) {
         SetEnvironmentVariableW(L"GUARDIANS_ENGINE", L"own");     // our own device
+        // the live shadow maps 4 times as wide as the console's in the 4K mode, twice in the lighter 1080p mode (gx_shadowres.inl)
+        if (console_type() < 3 && !GetEnvironmentVariableW(L"GUARDIANS_SHADOW_RES", NULL, 0)) SetEnvironmentVariableW(L"GUARDIANS_SHADOW_RES", L"2048");
         h = LoadLibraryW((g_dir + L"guardians-engine.dll").c_str());
         hlog("d3d11_x: guardians-engine.dll %s", h ? "loaded" : "NOT FOUND");
     }
