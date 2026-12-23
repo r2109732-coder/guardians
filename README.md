@@ -31,6 +31,8 @@ The ground and other surfaces seen at a shallow angle are drawn with 16x anisotr
 
 The baked sun shadows fade out softly at middle distance, where the console version cuts them off in hard, square steps. A line `GUARDIANS_SUN_EDGE=0` in the same file goes back to the console's.
 
+MODEL DETAIL in the launcher sets how far away rocks, buildings and objects keep their detailed models: Original (the console's distances), High (twice as far, the default) or Ultra (four times as far).
+
 ### Controls
 
 - **Controllers:** any Xbox-type (XInput) controller, also one turned on after the game started. Others (DualSense, Steam Controller) work when the game is started from Steam, through Steam Input.
