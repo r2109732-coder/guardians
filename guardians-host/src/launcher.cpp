@@ -27,6 +27,9 @@ void reread_settings();                                                         
 // nothing answered until it was clicked. So: SetForegroundWindow; if Windows refuses, again with this thread's input joined
 // to the window in front (AttachThreadInput); if it still refuses, an Alt press and release first (after one Windows lets any
 // program bring its window in front). Test runs (GUARDIANS_BACKGROUND=1) never come here.
+// All three can be refused (2026-12-22: the start screen was in front, but it closed at Play, half a second before the
+// game's window was there; Windows put another program in front meanwhile and kept it there). Windows never refuses the
+// program that is in front already, so the start screen now stays until the game's window has taken over (hand_over).
 bool bring_to_front(HWND h, const char *what) {
     if (!h) return false;
     ShowWindow(h, IsIconic(h) ? SW_RESTORE : SW_SHOW);
@@ -604,6 +607,7 @@ void show_cursor(bool on) {
 }
 
 LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (!S.d2d) return m == WM_CLOSE ? 0 : DefWindowProcW(h, m, wp, lp);   // Play was pressed (hand_over): only its last picture
     switch (m) {
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); draw(); EndPaint(h, &ps); return 0; }
     case WM_SIZE:
@@ -742,6 +746,21 @@ void reset(bool in_game) {
     if (!in_game && !game_ok()) note_missing_game();
 }
 
+// Play: the start screen's window stays as it is (its last picture, no input) until the game's window is in front, so that
+// this program is the one in front all the way. Its Direct2D objects go first: the game gets the memory as before.
+HANDLE g_played, g_game_front;                     // Play was pressed (launcher_run goes on); the game's window is in front
+void hand_over() {
+    release_all();
+    SetEvent(g_played);
+    const double t0 = now_s();
+    while (now_s() - t0 < 20) {
+        if (MsgWaitForMultipleObjects(1, &g_game_front, FALSE, 1000, QS_ALLINPUT) == WAIT_OBJECT_0) break;
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    }
+    hlog("launcher: closed %.2f s after Play", now_s() - t0);
+}
+
 // the window: before the game a window of its own (fullscreen or 1600 x 900); over the game a window over the game's,
 // owned by it, slightly see-through
 DWORD WINAPI launcher_thread(void *param) {
@@ -767,6 +786,8 @@ DWORD WINAPI launcher_thread(void *param) {
     // GUARDIANS_MENU_FOR seconds (default 6) as Resume
     const bool test = GetEnvironmentVariableW(L"GUARDIANS_BACKGROUND", tv, 8) && tv[0] == L'1';
     double test_for = GetEnvironmentVariableW(L"GUARDIANS_MENU_FOR", tv, 8) ? _wtof(tv) : 6.0;
+    // GUARDIANS_LAUNCHER_PLAY=<seconds> in a test run: the start screen too, behind every other window, Play after that time
+    if (test && !game) test_for = GetEnvironmentVariableW(L"GUARDIANS_LAUNCHER_PLAY", tv, 8) ? _wtof(tv) : 1.0;
     if (game) {
         RECT r;
         GetClientRect(game, &r);
@@ -791,8 +812,9 @@ DWORD WINAPI launcher_thread(void *param) {
             r.right = r.left + w;
             r.bottom = r.top + h;
         }
-        S.wnd = CreateWindowExW(0, L"GuardiansLauncher", L"Halo 5: Guardians", style | WS_VISIBLE, r.left, r.top, r.right - r.left,
-                                r.bottom - r.top, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        S.wnd = CreateWindowExW(test ? WS_EX_NOACTIVATE : 0, L"GuardiansLauncher", L"Halo 5: Guardians", style | (test ? 0 : WS_VISIBLE), r.left, r.top,
+                                r.right - r.left, r.bottom - r.top, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        if (test) SetWindowPos(S.wnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
     make_fonts();
     if (!test) bring_to_front(S.wnd, game ? "the menu" : "the start screen");
@@ -809,13 +831,16 @@ DWORD WINAPI launcher_thread(void *param) {
             if (GetTickCount() - S.listen_since > 5000) { S.listening = -1; redraw(); }
             else if (GetTickCount() - tick >= 250) { tick = GetTickCount(); redraw(); }
         }
-        if (test && game && now_s() - opened >= test_for) S.result = 1;
+        if (test && now_s() - opened >= test_for) S.result = 1;
         MsgWaitForMultipleObjects(0, NULL, FALSE, 16, QS_ALLINPUT);
     }
-    show_cursor(true);
+    if (game || S.result != 1) show_cursor(true);
     if (game) {
         if (S.result == 0) PostMessageW(game, WM_CLOSE, 0, 0);
         else if (!test) bring_to_front(game, "the game, after the menu");
+    } else if (S.result == 1) {
+        hlog("launcher: Play");
+        hand_over();
     }
     DestroyWindow(S.wnd);
     S.wnd = NULL;
@@ -823,7 +848,7 @@ DWORD WINAPI launcher_thread(void *param) {
     if (xm) FreeLibrary(xm);
     CoUninitialize();
     if (in_game) hlog("menu: %s", S.result == 1 ? "Resume" : "Quit game");
-    else hlog("launcher: %s", S.result == 1 ? "Play" : "Quit");
+    else if (S.result != 1) hlog("launcher: Quit");
     if (in_game) {
         InterlockedIncrement(&g_menu_closed);
         InterlockedExchange(&g_menu_open, 0);
@@ -887,17 +912,27 @@ bool launcher_run() {
         if (t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
         return false;
     }
-    if ((cl && (wcsstr(cl, L"--play") || wcsstr(cl, L"-play"))) || GetEnvironmentVariableW(L"GUARDIANS_BACKGROUND", v, 8) ||
+    if ((cl && (wcsstr(cl, L"--play") || wcsstr(cl, L"-play"))) ||
+        (GetEnvironmentVariableW(L"GUARDIANS_BACKGROUND", v, 8) && !GetEnvironmentVariableW(L"GUARDIANS_LAUNCHER_PLAY", v, 8)) ||
         !_wcsicmp(setting(L"launcher", L"launcher", L"show").c_str(), L"skip")) {
         hlog("launcher: skipped");
         return true;
     }
+    g_played = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_game_front = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE t = CreateThread(NULL, 0, launcher_thread, NULL, 0, NULL);
     if (!t) return true;
-    WaitForSingleObject(t, INFINITE);
+    const HANDLE either[2] = {g_played, t};
+    WaitForMultipleObjects(2, either, FALSE, INFINITE);
     CloseHandle(t);
     reread_settings();
     return S.result == 1;
+}
+
+// the game's window is there and shown: in front, then the start screen goes (appmodel.cpp)
+void launcher_done(HWND game, bool front) {
+    if (front) bring_to_front(game, "the game");
+    if (g_game_front) SetEvent(g_game_front);
 }
 
 // the menu over the game (F1, or Back + Start held: kbm.cpp); one at a time
