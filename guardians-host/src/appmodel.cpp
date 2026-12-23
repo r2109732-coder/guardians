@@ -139,7 +139,7 @@ static HRESULT STDMETHODCALLTYPE win_activate(void *) {
         bool background = GetEnvironmentVariableW(L"GUARDIANS_BACKGROUND", bg, 8) && bg[0] == L'1';   // test runs: never focused
         // test runs: shown behind every other window (SW_SHOWNOACTIVATE alone still put it on top of the user's windows)
         if (background) SetWindowPos(g_hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        else bring_to_front(g_hwnd, "the game");
+        launcher_done(g_hwnd, !background);
         if (background) hlog("window: activated (in the background)");
     }
     return S_OK;

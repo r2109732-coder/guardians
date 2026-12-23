@@ -97,6 +97,7 @@ void set_model_detail(int v);                    // applies at once; past either
 void model_detail_start(Image *game);            // before the game's entry point
 // launcher.cpp: a window of ours in front of the others, where Windows would leave it behind (what: for the log)
 bool bring_to_front(HWND h, const char *what);
+void launcher_done(HWND game, bool front);                        // launcher.cpp: the game's window in front, the start screen gone
 // launcher.cpp: the menu over the game (Resume, the settings, Controls, Quit)
 void menu_open_in_game();
 bool menu_is_open();
