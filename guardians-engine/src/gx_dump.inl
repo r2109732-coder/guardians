@@ -286,6 +286,30 @@ static void dump_target(DList *l, GxResource *t, const char *what, GxResource *c
     for (int k = 0; k < 7; k++) D.cur_more[k] = more ? more[k] : NULL;
 }
 
+// GUARDIANS_NAN_RUNS=1 (dump frame): inf / NaN pixels of the R11G11B10 target after every run of draws with one pixel shader:
+// which material makes them (GUARDIANS_EXP=9 looks after every draw: 33 MB each at 4K)
+static int dump_nan_runs() {
+    static int on = -1;
+    if (on < 0) { char v[8] = {}; on = env_get("GUARDIANS_NAN_RUNS", v, sizeof v) ? atoi(v) : 0; }
+    return on;
+}
+static void dump_run(DList *l, uint64_t ps) {
+    static GxResource *t;
+    static uint64_t was;
+    static size_t q0;
+    static int n;
+    if (!dump_nan_runs()) return;
+    if (D.cur == t && was == ps) return;
+    if (t && D.cur == t && t->g && res_format(t) == DXGI_FORMAT_R11G11B10_FLOAT && n < 250) {
+        char w[64];
+        snprintf(w, sizeof w, "run%03d-q%zu-%zu-%016llx", n++, q0, g_dq.size(), (unsigned long long)was);
+        dump_shot(l, t, w, true);
+    }
+    t = D.cur;
+    was = ps;
+    q0 = g_dq.size();
+}
+
 // ---- PNG
 static void png_chunk(FILE *f, const char *type, const uint8_t *data, uint32_t n) {
     uint8_t be[4] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n};
@@ -381,6 +405,7 @@ static void dump_write() {
     CreateDirectoryW(dir, NULL);
     int written = 0;
     for (DumpShot &s : D.shots) {
+        const bool files = !dump_nan_runs() || !strcmp(s.what, "presented") || strstr(s.what, "shot");
         uint32_t w = s.fp.Footprint.Width, h = s.fp.Footprint.Height;
         uint8_t *p = NULL;
         D3D12_RANGE rr = {0, (SIZE_T)(s.fp.Footprint.RowPitch * (UINT64)s.rows)};
@@ -391,7 +416,7 @@ static void dump_write() {
             bool ok = true;
             UINT cf = s.fmt;
             if (cf >= 19 && cf <= 22 && s.fp.Footprint.Format == DXGI_FORMAT_R32_TYPELESS) cf = DXGI_FORMAT_R32_FLOAT;   // the depth plane
-            for (uint32_t y = 0; y < h && ok && !s.quiet; y++) ok = dump_convert(cf, p + (size_t)y * s.fp.Footprint.RowPitch, w, &rgba[(size_t)y * w * 4], &gmin, &gmax, &gray);
+            for (uint32_t y = 0; y < h && ok && !s.quiet && files; y++) ok = dump_convert(cf, p + (size_t)y * s.fp.Footprint.RowPitch, w, &rgba[(size_t)y * w * 4], &gmin, &gmax, &gray);
             {   // inf / NaN pixels in float targets (they poison luminance averages and exposure)
                 uint64_t bad = 0;
                 uint32_t x0 = w, y0 = h, x1 = 0, y1 = 0;
@@ -409,6 +434,10 @@ static void dump_write() {
                             const uint32_t *fp32 = (const uint32_t *)(row + x * 16);
                             for (int k = 0; k < 4; k++) b |= ((fp32[k] >> 23) & 255) == 255;
                         } else break;
+                        if (b && bad < 12) {          // the first ones: where and what
+                            const uint32_t *v = (const uint32_t *)(row + (size_t)x * (cf == 26 ? 4 : cf == 10 ? 8 : 16));
+                            hlog("own: dump %03u %s: inf / NaN at (%u,%u): %08x %08x", s.seq, s.what, x, y, v[0], cf == 26 ? 0u : v[1]);
+                        }
                         if (b) { bad++; if (x < x0) x0 = x; if (y < y0) y0 = y; if (x > x1) x1 = x; if (y > y1) y1 = y; }
                     }
                 }
@@ -510,7 +539,8 @@ static void dump_write() {
             }
             wchar_t path[MAX_PATH + 160];
             swprintf(path, sizeof path / sizeof *path, L"%ls\\%03u-%hs-f%u-%ux%u.png", dir, s.seq, s.what, s.fmt, w, h);
-            if (ok && png_write(path, rgba.data(), w, h)) written++;
+            if (!files) {}
+            else if (ok && png_write(path, rgba.data(), w, h)) written++;
             else hlog("own: dump %03u (%s, format %u, %ux%u) not written%s", s.seq, s.what, s.fmt, w, h, ok ? "" : " (format)");
             if (!gray.empty()) hlog("own: dump %03u %s: values %g .. %g", s.seq, s.what, gmin, gmax);
             D3D12_RANGE none = {0, 0};
@@ -575,15 +605,49 @@ static void shots_present(DList *l, GxResource *presented) {
     D.seq = seq;
     g_shot_next++;
 }
+// GUARDIANS_NAN_RUNS=1: the dump waits (looking 5 times a second from its time on) until the middle of the picture has a hole: 5000
+// pixels of exactly 0, what invalid pixels leave after the bloom. =2: it only counts them, no dump
+static bool dump_hole(DList *l, GxResource *presented) {
+    static double next;
+    if (now_s() < next) return false;
+    next = now_s() + 0.2;
+    D.state = 2;
+    dump_shot(l, presented, "hole");
+    D.state = 1;
+    if (D.shots.empty()) return false;
+    gfx_submit();
+    gfx_wait(G.submitted);
+    DumpShot s = D.shots.back();
+    D.shots.clear();
+    uint32_t zero = 0;
+    uint8_t *p = NULL;
+    if (SUCCEEDED(s.rb->Map(0, NULL, (void **)&p)) && p) {
+        const uint32_t w = s.fp.Footprint.Width, h = s.fp.Footprint.Height;
+        for (uint32_t y = h / 3; y < h * 2 / 3; y++) {
+            const uint32_t *row = (const uint32_t *)(p + (size_t)y * s.fp.Footprint.RowPitch);
+            for (uint32_t x = w / 4; x < w * 3 / 4; x++) zero += !(row[x] & 0x3fffffff);
+        }
+        D3D12_RANGE none = {0, 0};
+        s.rb->Unmap(0, &none);
+    }
+    s.rb->Release();
+    static int looks, holes;
+    looks++;
+    if (zero >= 5000) holes++;
+    if (zero || looks % 25 == 0) hlog("own: hole: %u black pixels in the middle (%d of %d looks had a hole)", zero, holes, looks);
+    return zero >= 5000 && dump_nan_runs() == 1;
+}
 // at present (G.lock held): arm -> capture the next frame -> write
 static void dump_present(DList *l, GxResource *presented) {
     shots_present(l, presented);
+    if (dump_nan_runs()) l = gfx_list();          // (a screenshot has submitted the one this began with)
     if (InterlockedExchange(&g_luma_dump_req, 0) && D.state == 0) {
         D.at = 0;
         D.state = 1;
         hlog("own: frame dump armed by a flash (GUARDIANS_LUMA_DUMP)");
     }
     if (g_dump_arm_frame && g_dump_arm_frame != ~0ull && D.state == 0 && G.frames >= g_dump_arm_frame) { D.state = 1; D.at = 0; g_dump_arm_frame = ~0ull; }
+    if (D.state == 1 && now_s() >= D.at && dump_nan_runs() && !dump_hole(l, presented)) return;
     if (D.state == 1 && now_s() >= D.at) { D.state = 2; D.cur = NULL; D.seq = 0; hlog("own: frame dump: capturing frame %llu", (unsigned long long)G.frames); return; }
     if (D.state != 2) return;
     if (D.cur) dump_shot(l, D.cur, "last");
