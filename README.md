@@ -27,6 +27,8 @@ You need Windows 10 or 11 (64-bit), a graphics card with Direct3D 12, and the Mi
 
 Start `Guardians.exe` and choose the game's exe in the launcher (GAME EXE): the main program of your copy, in the folder with the game's DLLs and data. Its name and the folder names don't matter. The console's system files (`xg_x.dll`, usually in `EmbeddedXvd\Windows\System32\`) are found next to the game's folder or below the folder above it. Settings are kept in `data\guardians.ini`, and logs in `data\logs\`: each start writes new ones (with the game's own log lines in `guardians-host.log`) and keeps the last 10 sessions' logs in `data\logs\previous\`, so the log of a session where something went wrong is still there after the next start.
 
+The ground and other surfaces seen at a shallow angle are drawn with 16x anisotropic filtering, where the console version uses 2x to 8x or none. A line `GUARDIANS_ANISO=0` in `data\guardians-engine-env.txt` goes back to the console's.
+
 ### Controls
 
 - **Controllers:** any Xbox-type (XInput) controller, also one turned on after the game started. Others (DualSense, Steam Controller) work when the game is started from Steam, through Steam Input.
