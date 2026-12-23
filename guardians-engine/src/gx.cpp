@@ -1135,6 +1135,7 @@ static void dxbc_checksum(const uint8_t *data, size_t size, uint32_t out[4]) {
 }
 #include "gx_tgsm.inl"
 #include "gx_unorm.inl"
+#include "gx_sunedge.inl"
 static volatile int64_t g_sig_ok, g_sig_bad;
 extern "C" int gx_shader_rewrite(uint32_t slot, const void **pcode, size_t *plen);   // shader_rewrite.c
 extern "C" void gx_shader_ops(int on);
@@ -1197,6 +1198,18 @@ static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T
                  (unsigned long long)ins, deep ? " (and reads inside flow control left as they are)" : "");
         c = fixed.data();
         l = fixed.size();
+    }
+    if (stage == 15 && readable(c, l)) {             // the sun's baked shadow fades into its cut (gx_sunedge.inl)
+        static float edge = -2;
+        if (edge < -1) { char v[16] = {}; float k = env_get("GUARDIANS_SUN_EDGE", v, sizeof v) ? (float)atof(v) : 4; edge = k < 0 ? -1 : k; }
+        const int k = edge != 0 ? shader_fix_sun_edge((const uint8_t *)c, l, fixed, edge) : 0;
+        if (k) {
+            static volatile int32_t lg;
+            if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 40)
+                hlog("own: pixel shader %016llx: %d sun branch(es) fade into the baked shadow", (unsigned long long)fnv(1469598103934665603ull, c, l), k);
+            c = fixed.data();
+            l = fixed.size();
+        }
     }
     GxShader *s = new GxShader();
     obj_init(s, d, VT_DEVICECHILD, C_SHADER);
