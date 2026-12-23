@@ -29,6 +29,8 @@ Start `Guardians.exe` and choose the game's exe in the launcher (GAME EXE): the 
 
 The ground and other surfaces seen at a shallow angle are drawn with 16x anisotropic filtering, where the console version uses 2x to 8x or none. A line `GUARDIANS_ANISO=0` in `data\guardians-engine-env.txt` goes back to the console's.
 
+The baked sun shadows fade out softly at middle distance, where the console version cuts them off in hard, square steps. A line `GUARDIANS_SUN_EDGE=0` in the same file goes back to the console's.
+
 ### Controls
 
 - **Controllers:** any Xbox-type (XInput) controller, also one turned on after the game started. Others (DualSense, Steam Controller) work when the game is started from Steam, through Steam Input.
