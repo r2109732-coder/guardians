@@ -251,6 +251,7 @@ static bool copy_later() { return cp_threaded(); }
 static int g_reupload = -1;                       // GUARDIANS_REUPLOAD=1 (test): large buffers uploaded every frame
 static std::vector<GxResource *> g_uploaded_big;
 static void dump_target(DList *l, GxResource *t, const char *what, GxResource *const *more = NULL);
+static void dump_run(DList *l, uint64_t ps);
 static void dump_shot(DList *l, GxResource *r, const char *what, bool quiet = false);
 static int g_exp_mode_global;
 static thread_local uint64_t g_replay_ra;
@@ -4759,6 +4760,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
         for (UINT k = 1; k < rs->nrtv && k < 8; k++) more[k - 1] = rs->rtv[k] && rs->rtv[k]->res ? rs->rtv[k]->res : NULL;
         dump_target(l, rs->nrtv && rs->rtv[0] && rs->rtv[0]->res ? rs->rtv[0]->res : rs->dsv ? rs->dsv->res : NULL, "draw", more);
     }
+    if (dump_capturing()) dump_run(l, rs->st[ST_PS].shader ? rs->st[ST_PS].shader->hash : 0);
     g_in_draw = true;
     g_draw_broken = false;
     struct Guard { ~Guard() { g_in_draw = false; g_cur_dsv = NULL; } } guard;

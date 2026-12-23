@@ -1149,6 +1149,7 @@ static void dxbc_checksum(const uint8_t *data, size_t size, uint32_t out[4]) {
 #include "gx_unorm.inl"
 #include "gx_sunedge.inl"
 #include "gx_shadowblur.inl"
+#include "gx_zeromul.inl"
 static volatile int64_t g_sig_ok, g_sig_bad;
 extern "C" int gx_shader_rewrite(uint32_t slot, const void **pcode, size_t *plen);   // shader_rewrite.c
 extern "C" void gx_shader_ops(int on);
@@ -1230,6 +1231,20 @@ static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T
         if (shader_fix_shadow_blur((const uint8_t *)c, l, narrow, shadow_scale() >= 4 ? 0.42f : 0.7f)) {
             hlog("own: pixel shader %016llx: the far live shadow map's blur is narrower", (unsigned long long)fnv(1469598103934665603ull, c, l));
             fixed.swap(narrow);
+            c = fixed.data();
+            l = fixed.size();
+        }
+    }
+    if (stage == 15 && readable(c, l)) {             // zero times infinity is zero on the console (gx_zeromul.inl)
+        static int on = -1;
+        if (on < 0) {
+            char v[8] = {};
+            on = !(env_get("GUARDIANS_ZERO_MUL", v, sizeof v) && v[0] == '0');
+            hlog("own: zero times infinity in pixel shaders: %s", on ? "zero, as on the console" : "NaN (GUARDIANS_ZERO_MUL=0)");
+        }
+        std::vector<uint8_t> safe;
+        if (on && shader_fix_zero_mul((const uint8_t *)c, l, safe)) {
+            fixed.swap(safe);
             c = fixed.data();
             l = fixed.size();
         }
