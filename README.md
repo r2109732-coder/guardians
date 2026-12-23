@@ -31,6 +31,8 @@ The ground and other surfaces seen at a shallow angle are drawn with 16x anisotr
 
 The baked sun shadows fade out softly at middle distance, where the console version cuts them off in hard, square steps. A line `GUARDIANS_SUN_EDGE=0` in the same file goes back to the console's.
 
+The shadows of thin things (fence wires, railings) reach about 50 m, where the console version shows them only within about 9 m of the player: its live shadow maps are drawn at 4096 x 4096 (2048 x 2048 with RESOLUTION set to 1080p) instead of 1024 x 1024. A line `GUARDIANS_SHADOW_RES=1024` in the same file goes back to the console's.
+
 MODEL DETAIL in the launcher sets how far away rocks, buildings and objects keep their detailed models: Original (the console's distances), High (twice as far, the default) or Ultra (four times as far).
 
 ### Controls

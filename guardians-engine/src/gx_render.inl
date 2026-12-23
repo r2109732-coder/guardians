@@ -88,6 +88,7 @@ struct GpuRes {
     std::vector<uint8_t> sub_up;               // tiled textures: subresources on the GPU for contents version sub_up_version
     std::vector<uint64_t> mip_hash;            // GUARDIANS_TEX_AUDIT: per mip, the hash of the tiled bytes that went up (0: none)
     uint32_t sub_up_version = 0;
+    uint8_t scale = 1;                         // a live shadow map: made this many times as wide and high (gx_shadowres.inl)
     // Only its small mips are up, from this one on, while the workers untile the whole texture (untile_soft; 0: not so): its views
     // sample no finer one
     uint8_t soft_mip = 0;
@@ -1184,6 +1185,7 @@ static void pm_drop(GxResource *r) {
     PreMake *p = __atomic_exchange_n(&r->pre, (PreMake *)NULL, __ATOMIC_ACQ_REL);
     if (p) pm_release(p);                         // (still queued: the thread skips it; made: released)
 }
+#include "gx_shadowres.inl"
 static bool res_d3d_desc(GxResource *r, D3D12_RESOURCE_DESC *pd, D3D12_CLEAR_VALUE *pcv_out, bool *has_cv, D3D12_RESOURCE_STATES *init) {
     D3D12_RESOURCE_DESC d = {};
     UINT bind = res_bind(r);
@@ -1199,6 +1201,10 @@ static bool res_d3d_desc(GxResource *r, D3D12_RESOURCE_DESC *pd, D3D12_CLEAR_VAL
     d.Format = fmt_typeless(fmt);
     d.SampleDesc.Count = r->dim == 3 && r->t2.SampleDesc.Count ? r->t2.SampleDesc.Count : 1;
     d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    if (r->dim == 3) {
+        const int k = shadow_scale_of(r->t2.Width, r->t2.Height, d.MipLevels, d.Format, bind);
+        d.Width *= k; d.Height *= k;
+    }
     if (bind & D3D11_BIND_RENDER_TARGET) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if ((bind & D3D11_BIND_DEPTH_STENCIL) || fmt_is_depth(fmt)) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     if ((bind & D3D11_BIND_UNORDERED_ACCESS) && d.SampleDesc.Count == 1 && !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
@@ -1272,6 +1278,10 @@ static GpuRes *res_gpu(GxResource *r) {
         d.Format = fmt_typeless(fmt);
         d.SampleDesc.Count = r->dim == 3 && r->t2.SampleDesc.Count ? r->t2.SampleDesc.Count : 1;
         d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        if (r->dim == 3) {
+            g->scale = (uint8_t)shadow_scale_of(r->t2.Width, r->t2.Height, d.MipLevels, d.Format, bind);
+            d.Width *= g->scale; d.Height *= g->scale;
+        }
         if (bind & D3D11_BIND_RENDER_TARGET) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         if ((bind & D3D11_BIND_DEPTH_STENCIL) || fmt_is_depth(fmt)) d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         if ((bind & D3D11_BIND_UNORDERED_ACCESS) && d.SampleDesc.Count == 1 && !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
@@ -2607,6 +2617,7 @@ static void gfx_desc(const RState *rs, D3D12_PRIMITIVE_TOPOLOGY_TYPE ptype, cons
         d.RasterizerState.FillMode = (D3D12_FILL_MODE)r->FillMode; d.RasterizerState.CullMode = (D3D12_CULL_MODE)r->CullMode;
         d.RasterizerState.FrontCounterClockwise = r->FrontCounterClockwise; d.RasterizerState.DepthBias = r->DepthBias;
         d.RasterizerState.DepthBiasClamp = r->DepthBiasClamp; d.RasterizerState.SlopeScaledDepthBias = r->SlopeScaledDepthBias;
+        if (dsf == DXGI_FORMAT_D16_UNORM) d.RasterizerState.SlopeScaledDepthBias *= shadow_scale();   // (the live shadow maps)
         d.RasterizerState.DepthClipEnable = r->DepthClipEnable; d.RasterizerState.MultisampleEnable = r->MultisampleEnable;
         d.RasterizerState.AntialiasedLineEnable = r->AntialiasedLineEnable;
     }
@@ -5106,17 +5117,20 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
             for (UINT i = 0; i < nrt; i++) { EC.rtv[i] = rtv[i]; EC.rtv_res[i] = rres[i]; }
         }
     }
-    if (rs->nvp && (EC.nvp != rs->nvp || memcmp(EC.vp, rs->vp, rs->nvp * sizeof(D3D12_VIEWPORT)))) {
-        l->RSSetViewports(rs->nvp, rs->vp);
+    const int larger = has_ds && rs->dsv->res->g ? rs->dsv->res->g->scale : 1;       // into a live shadow map (gx_shadowres.inl)
+    D3D12_VIEWPORT lvp[16];
+    const D3D12_VIEWPORT *vp = shadow_vp((const D3D12_VIEWPORT *)rs->vp, rs->nvp, larger, lvp);
+    if (rs->nvp && (EC.nvp != rs->nvp || memcmp(EC.vp, vp, rs->nvp * sizeof(D3D12_VIEWPORT)))) {
+        l->RSSetViewports(rs->nvp, vp);
         EC.nvp = rs->nvp;
-        memcpy(EC.vp, rs->vp, rs->nvp * sizeof(D3D12_VIEWPORT));
+        memcpy(EC.vp, vp, rs->nvp * sizeof(D3D12_VIEWPORT));
     }
     {
         bool scissor = rs->raster && ((const D3D11_RASTERIZER_DESC *)rs->raster->desc)->ScissorEnable;
         D3D12_RECT full[16];
         const D3D12_RECT *sc;
         UINT n;
-        if (scissor && rs->nsc) { sc = (const D3D12_RECT *)rs->sc; n = rs->nsc; }
+        if (scissor && rs->nsc) { n = rs->nsc; sc = shadow_sc((const D3D12_RECT *)rs->sc, n, larger, full); }
         else {
             n = rs->nvp ? rs->nvp : 1;
             for (UINT i = 0; i < n; i++) full[i] = {0, 0, 16384, 16384};

@@ -555,6 +555,18 @@ static HRESULT STDMETHODCALLTYPE dev_create_gs_so(GxDevice *dev, const void *cod
 static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T len, void **out);
 static HRESULT make_state(GxDevice *d, uint32_t slot, const void *desc, size_t size, const uint32_t *gcn, void **out);
 static HRESULT STDMETHODCALLTYPE dev_create_layout(GxDevice *d, const D3D11_INPUT_ELEMENT_DESC *e, UINT n, const void *code, SIZE_T code_len, void **out);
+// GUARDIANS_SHADOW_RES: the live shadow maps' width here (gx_shadowres.inl), as a multiple of the game's 1024
+static int shadow_scale() {
+    static int s;
+    if (!s) {
+        char v[16] = {};
+        const int px = env_get("GUARDIANS_SHADOW_RES", v, sizeof v) ? atoi(v) : 4096;
+        const int k = px >= 4096 ? 4 : px >= 2048 ? 2 : 1;
+        hlog("own: live shadow maps: %d x %d (the game's: 1024 x 1024)", 1024 * k, 1024 * k);
+        s = k;
+    }
+    return s;
+}
 #include "gx_render.inl"
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1136,6 +1148,7 @@ static void dxbc_checksum(const uint8_t *data, size_t size, uint32_t out[4]) {
 #include "gx_tgsm.inl"
 #include "gx_unorm.inl"
 #include "gx_sunedge.inl"
+#include "gx_shadowblur.inl"
 static volatile int64_t g_sig_ok, g_sig_bad;
 extern "C" int gx_shader_rewrite(uint32_t slot, const void **pcode, size_t *plen);   // shader_rewrite.c
 extern "C" void gx_shader_ops(int on);
@@ -1207,6 +1220,16 @@ static HRESULT make_shader(GxDevice *d, uint32_t stage, const void *code, SIZE_T
             static volatile int32_t lg;
             if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 40)
                 hlog("own: pixel shader %016llx: %d sun branch(es) fade into the baked shadow", (unsigned long long)fnv(1469598103934665603ull, c, l), k);
+            c = fixed.data();
+            l = fixed.size();
+        }
+    }
+    if (stage == 15 && shadow_scale() > 1 && readable(c, l)) {       // the far live shadow map's blur (gx_shadowblur.inl)
+        std::vector<uint8_t> narrow;
+        // (up to 14 cm; the near map's: 5. At 4096 it becomes 6, at 2048 10: 2 of its texels, fewer shows them)
+        if (shader_fix_shadow_blur((const uint8_t *)c, l, narrow, shadow_scale() >= 4 ? 0.42f : 0.7f)) {
+            hlog("own: pixel shader %016llx: the far live shadow map's blur is narrower", (unsigned long long)fnv(1469598103934665603ull, c, l));
+            fixed.swap(narrow);
             c = fixed.data();
             l = fixed.size();
         }
