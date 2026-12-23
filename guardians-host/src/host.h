@@ -91,6 +91,10 @@ void set_controller_layout(int v);
 uint16_t layout_xinput_button(uint16_t b);       // a game action's XInput button under the layout in use
 void layout_prompts_start(Image *game);          // the game's button prompts follow the layout (before its entry point)
 void game_log_start(Image *game);                // game_log.cpp: the game's own log in ours (GUARDIANS_GAME_LOG=0: off)
+// detail.cpp: how far away the game keeps its detailed models - 0 its own distances, 1 high, 2 ultra
+int model_detail();
+void set_model_detail(int v);                    // applies at once; past either end it goes around
+void model_detail_start(Image *game);            // before the game's entry point
 // launcher.cpp: a window of ours in front of the others, where Windows would leave it behind (what: for the log)
 bool bring_to_front(HWND h, const char *what);
 // launcher.cpp: the menu over the game (Resume, the settings, Controls, Quit)

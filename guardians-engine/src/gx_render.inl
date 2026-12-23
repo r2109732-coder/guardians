@@ -83,6 +83,7 @@ struct GpuRes {
     ID3D12Resource *shadow = nullptr;
     D3D12_RESOURCE_STATES shadow_state = D3D12_RESOURCE_STATE_COMMON;
     uint64_t depth_epoch = 1, shadow_epoch = 0;
+    ID3D12Resource *dots_in = nullptr;         // depth targets: the resource whose stencil has the game's dot pattern (stencil_dots)
     uint64_t retry_at = 0;                     // tiled textures with mips not streamed in yet: the frame to look again
     std::vector<uint8_t> sub_up;               // tiled textures: subresources on the GPU for contents version sub_up_version
     std::vector<uint64_t> mip_hash;            // GUARDIANS_TEX_AUDIT: per mip, the hash of the tiled bytes that went up (0: none)
@@ -1787,6 +1788,7 @@ static void alias_sync(DList *l, GxResource *r) {
     }
     r->g->gpu_written = true;
     r->g->dirty = false;
+    r->g->dots_in = a.g->dots_in == a.g->r ? r->g->r : nullptr;
     r->g->depth_epoch++;                           // (a depth shadow taken from it is out of date)
     if (g_alias_copies++ < 12)
         hlog("own: alias sync at %llx: %llux%u format %u (flags %x) gets the contents of %llux%u format %u (flags %x), written over the same memory after it (%s)",
@@ -5644,6 +5646,63 @@ static void rd_clear_rtv(GxContext *c, GxView *v, const float *color) {
              (unsigned long long)v->res->addr, res_format(v->res), color[0], color[1], color[2], color[3], dump_draw_count());
     l->ClearRenderTargetView(h, color, 0, NULL);
 }
+// The dot pattern in the stencil's low four bits (2026-12-22). A model that gives way to a simpler version (rocks and other
+// clutter at 3-4, 6-7 .. units, objects going out of range) does so by dissolving: the old version is drawn where (amount
+// left, 0-15) >= the stencil's low bits, the new one where it is less, over dots that hold 0-15 in a 4x4 order. The game
+// writes these dots once, with the CPU, straight into the memory of its depth targets' stencil plane (they all share one)
+// and from then on keeps them: it only clears depth, and every state leaves these bits alone (write mask f0). That memory
+// is not our stencil, which stayed 0: the old version was drawn whole to the very end and the rocks of a pile were gone from
+// one frame to the next. So the dots go into the stencil here, at the first depth clear after the game wrote them.
+// In memory they are 8x8 blocks of 64 bytes, all alike, their pixels in the order x0 y0 x1 y1 x2 y2 of the bits of x and y.
+// GUARDIANS_STENCIL_DOTS=0: not (as before).
+static void stencil_dots(DList *l, GxResource *r) {
+    GpuRes *g = r->g;
+    if (!r->planes[2] || !g || !g->r || g->dots_in == g->r) return;
+    static int on = -1;
+    if (on < 0) { char v[8]; on = !(env_get("GUARDIANS_STENCIL_DOTS", v, sizeof v) && v[0] == '0'); }
+    if (!on) return;
+    const UINT PITCH = 4096, ROWS = 2176;
+    D3D12_RESOURCE_DESC d = g->r->GetDesc();
+    if (d.Format != DXGI_FORMAT_R32G8X24_TYPELESS || d.MipLevels != 1 || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1 || d.Width > PITCH || d.Height > ROWS) return;
+    static ID3D12Resource *buf;                   // the dots over the largest target; a smaller one takes its corner
+    if (!buf) {
+        const uint64_t blocks = d.Width * d.Height / 64;
+        uint8_t dot[64], other[64];
+        bool any = false;
+        if (!safe_copy(dot, (const uint8_t *)r->planes[2], 64)) return;
+        for (uint8_t b : dot) any |= (b & 15) != 0;
+        if (!any) return;                         // not written yet
+        for (uint64_t at : {blocks / 3, blocks / 2, blocks - 1})
+            if (!safe_copy(other, (const uint8_t *)(r->planes[2] + at * 64), 64) || memcmp(dot, other, 64)) {
+                static int said;
+                if (!said++) hlog("own: the stencil's memory (%llx) does not hold one pattern throughout (yet)", (unsigned long long)r->planes[2]);
+                return;
+            }
+        D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = (UINT64)PITCH * ROWS; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        uint8_t *p = NULL;
+        D3D12_RANGE none = {0, 0};
+        if (FAILED(G.d3d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, __uuidof(ID3D12Resource), (void **)&buf)) ||
+            FAILED(buf->Map(0, &none, (void **)&p)) || !p) {
+            if (buf) { buf->Release(); buf = NULL; }
+            return;
+        }
+        for (UINT y = 0; y < ROWS; y++)
+            for (UINT x = 0; x < PITCH; x++)
+                p[y * PITCH + x] = dot[(x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3] & 15;
+        buf->Unmap(0, NULL);
+        hlog("own: the dots models dissolve over: from the game's memory (%llx) into the stencil", (unsigned long long)r->planes[2]);
+    }
+    res_barrier(l, g, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
+    dl.pResource = g->r; dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dl.SubresourceIndex = 1;   // plane 1, the stencil
+    sl.pResource = buf; sl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    sl.PlacedFootprint.Footprint = {DXGI_FORMAT_R8_TYPELESS, (UINT)d.Width, d.Height, 1, PITCH};
+    l->CopyTextureRegion(&dl, 0, 0, 0, &sl, NULL);
+    g->dots_in = g->r;
+}
 static void rd_clear_dsv(GxContext *c, GxView *v, UINT flags, float depth, UINT8 stencil) {
     const ParStop stop;
     lc_break(2);
@@ -5652,6 +5711,8 @@ static void rd_clear_dsv(GxContext *c, GxView *v, UINT flags, float depth, UINT8
     DList *l = gfx_list();
     D3D12_CPU_DESCRIPTOR_HANDLE h;
     if (!l || !view_cpu(v, &h)) return;
+    if (flags & 2) v->res->g->dots_in = NULL;      // (the game never does)
+    else stencil_dots(l, v->res);
     res_barrier(l, v->res->g, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     v->res->g->gpu_written = true; watch_write(v->res, "rd_clear_dsv", 0, 0); alias_wrote(v->res);
     v->res->g->dirty = false;

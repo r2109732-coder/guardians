@@ -204,6 +204,9 @@ void build_rows() {
             set_setting(TITLE, L"resolution", S.res);
         }, g ? L"4K is the game's own Xbox One X mode (its 4K textures and render targets). 1080p is the Xbox One S game.\nApplies the next time the game starts."
              : L"4K is the game's own Xbox One X mode (its 4K textures and render targets). 1080p is the Xbox One S game."});
+    S.rows.push_back({L"MODEL DETAIL", [] { return std::wstring(model_detail() == 0 ? L"Original" : model_detail() == 1 ? L"High (2x distance)" : L"Ultra (4x distance)"); },
+        [](int d) { set_model_detail(model_detail() + (d < 0 ? -1 : 1)); },
+        L"How far away rocks, buildings and objects keep their detailed models. Original is the console's: they switch to simpler ones close by."});
     S.rows.push_back({L"HDR", [] { return std::wstring(_wcsicmp(S.hdr.c_str(), L"on") ? L"Off" : L"On"); },
         [](int) {
             S.hdr = _wcsicmp(S.hdr.c_str(), L"on") ? L"on" : L"off";

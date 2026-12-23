@@ -736,6 +736,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!game) { hlog("the game could not be loaded"); return 1; }
     game_log_start(game);
     layout_prompts_start(game);
+    model_detail_start(game);
     binder_summary();
     cxx_runtimes_know_our_images();
     winrt_coll_selftest();
