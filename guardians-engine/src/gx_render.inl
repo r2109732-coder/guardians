@@ -2320,6 +2320,26 @@ static void view_gpu_free(GxView *v) {
     v->gpu = NULL;
 }
 // (g_samp_epoch, gx.cpp: moved on when a sampler object gets its descriptor, or one goes (gx.cpp obj_free))
+// Surfaces seen at a shallow angle (the ground from a few meters ahead on) with 16x anisotropic filtering. The game asks for 2x, 4x or 8x,
+// or none, to spare the console: its ground was sharp in a small circle around the player and smeared sideways beyond it. Raised where
+// the game filters that way already and for smooth tiling textures; not for clamped ones (the screen's own pictures) or comparisons
+// (shadow maps). GUARDIANS_ANISO=<n>: at least that ratio; 0: as the game asks.
+static void sampler_aniso(D3D12_SAMPLER_DESC *d) {
+    static int want = -1;
+    if (want < 0) {
+        char v[8];
+        want = env_get("GUARDIANS_ANISO", v, sizeof v) ? atoi(v) : 16;
+        if (want < 0 || want > 16) want = 16;
+        if (want) hlog("own: anisotropic filtering: at least %dx", want); else hlog("own: anisotropic filtering: as the game asks");
+    }
+    if (want < 2) return;
+    auto tiles = [](D3D12_TEXTURE_ADDRESS_MODE m) { return m == D3D12_TEXTURE_ADDRESS_MODE_WRAP || m == D3D12_TEXTURE_ADDRESS_MODE_MIRROR; };
+    if (d->Filter == D3D12_FILTER_ANISOTROPIC) d->MaxAnisotropy = std::max(d->MaxAnisotropy, (UINT)want);
+    else if (d->Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR && tiles(d->AddressU) && tiles(d->AddressV) && d->MaxLOD > 0.0f) {
+        d->Filter = D3D12_FILTER_ANISOTROPIC;
+        d->MaxAnisotropy = (UINT)want;
+    }
+}
 static D3D12_CPU_DESCRIPTOR_HANDLE sampler_cpu(GxState *s) {
     if (!s) return G.null_samp;
     if (s->samp_index) return heap_cpu(G.cpu_samp, G.inc_samp, s->samp_index);
@@ -2329,6 +2349,7 @@ static D3D12_CPU_DESCRIPTOR_HANDLE sampler_cpu(GxState *s) {
     __atomic_add_fetch(&g_samp_epoch, 1, __ATOMIC_RELAXED);
     D3D12_SAMPLER_DESC d;
     memcpy(&d, s->desc, sizeof d);              // D3D11_SAMPLER_DESC and D3D12_SAMPLER_DESC share their layout
+    sampler_aniso(&d);
     D3D12_CPU_DESCRIPTOR_HANDLE h = heap_cpu(G.cpu_samp, G.inc_samp, i);
     G.d3d->CreateSampler(&d, h);
     return h;
