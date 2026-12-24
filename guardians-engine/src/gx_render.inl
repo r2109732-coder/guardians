@@ -252,6 +252,10 @@ static int g_reupload = -1;                       // GUARDIANS_REUPLOAD=1 (test)
 static std::vector<GxResource *> g_uploaded_big;
 static void dump_target(DList *l, GxResource *t, const char *what, GxResource *const *more = NULL);
 static void dump_run(DList *l, uint64_t ps);
+static bool nan_watch_on();                       // gx_nanwatch.inl
+static void nan_run(DList *l, RState *rs);
+static void nan_present();
+static void nan_dispatch(DList *l, RState *rs);
 static void dump_shot(DList *l, GxResource *r, const char *what, bool quiet = false);
 static int g_exp_mode_global;
 static thread_local uint64_t g_replay_ra;
@@ -1523,6 +1527,22 @@ static void title_snapshot(uint8_t *dst, const uint8_t *src, uint64_t n, bool ti
     if (k <= 8 || (k & (k - 1)) == 0)
         hlog("own: a draw's buffer at %llx (%llu B) is gone or ends early (freed under a replayed command list; %d so far): "
              "%llu B copied, zeros for the rest", (unsigned long long)(uintptr_t)src, (unsigned long long)n, (int)k, (unsigned long long)ok);
+}
+// A constant window is a multiple of 256 bytes in D3D12, the shader's own size is not: the bytes between them are zeros, what
+// D3D11 reads past the end, not what an earlier frame left in the ring. Shaders do read there: the fog table's (CS
+// 96550bee6fba9769) blends entries i and i + 1 of 256 numbers at the very end of its constants, and at the last one the
+// next, whose weight is 0, is past the end. Harmless until the bytes left there were an infinity or a NaN (0 * NaN): the
+// table's far corner was NaN for that frame, and the bloom made black boxes with a white glow of the fog drawn with it
+// (Meridian, 2026-12-24). GUARDIANS_CB_TAIL=0: what the ring holds, as before; =nan (test): all ones, a NaN every time.
+static void ring_tail(uint64_t o, uint64_t n) {    // after the n bytes of a window at ring offset o
+    static int fill = -1;
+    if (fill < 0) {
+        char v[8] = {};
+        const bool got = env_get("GUARDIANS_CB_TAIL", v, sizeof v);
+        fill = got && v[0] == '0' ? 2 : got && v[0] == 'n' ? 1 : 0;
+        if (fill) hlog("own: GUARDIANS_CB_TAIL: the bytes after a shader's constants are %s", fill == 1 ? "NaN" : "what the ring held");
+    }
+    if ((n & 255) && fill < 2) memset(G.ring_cpu + o + n, fill ? 0xff : 0, 256 - (n & 255));
 }
 static uint64_t g_up_need;                       // how many bytes of a buffer its reader's view covers (0: all)
 static uint64_t g_ring_reads;                    // copies the GPU made out of the rings (ring_read)
@@ -3562,6 +3582,7 @@ static bool cb_bind(DList *l, StageState &st, UINT i, bool compute, int stage, c
                 if (it != g_cb_late_at.end()) o = it->second;
                 else {
                     o = ring_alloc(n, 256);
+                    ring_tail(o, n);
                     g_cb_late.push_back({cb, G.ring_cpu + o, res_cpu(cb) + off, n});
                     g_cb_late_at[key] = o;
                     g_cb_late_res.insert(cb);
@@ -3603,6 +3624,7 @@ static bool cb_bind(DList *l, StageState &st, UINT i, bool compute, int stage, c
                     o = ring_alloc(n, 256);
                     late_src_note(res_cpu(cb) + off, n, cb->addr ? 1 : 2, cb);
                     title_snapshot(G.ring_cpu + o, res_cpu(cb) + off, n, cb->addr != 0);
+                    ring_tail(o, n);
                     chk_ring(o, n, res_cpu(cb) + off);
                     if (key) g_snap_cache.put(key, o);
                     G.snapshots++;
@@ -4671,7 +4693,7 @@ static bool draw_diag() {
     static bool on;
     if (frame != G.frames) {
         frame = G.frames;
-        on = bbox_on() || flare_diag_on() || light_diag_on() || fsl_on() || qt_on() || g_so_log || gp_on() || dump_capturing() || g_exp_mode_global > 0;
+        on = bbox_on() || flare_diag_on() || light_diag_on() || fsl_on() || qt_on() || g_so_log || gp_on() || dump_capturing() || nan_watch_on() || g_exp_mode_global > 0;
     }
     return on || dump_capturing();
 }
@@ -4761,6 +4783,7 @@ static void rd_draw(GxContext *c, DrawKind k, UINT a, UINT b, UINT cc, INT d, UI
         dump_target(l, rs->nrtv && rs->rtv[0] && rs->rtv[0]->res ? rs->rtv[0]->res : rs->dsv ? rs->dsv->res : NULL, "draw", more);
     }
     if (dump_capturing()) dump_run(l, rs->st[ST_PS].shader ? rs->st[ST_PS].shader->hash : 0);
+    if (nan_watch_on()) nan_run(l, rs);
     g_in_draw = true;
     g_draw_broken = false;
     struct Guard { ~Guard() { g_in_draw = false; g_cur_dsv = NULL; } } guard;
@@ -5571,6 +5594,7 @@ static void rd_dispatch(GxContext *c, UINT x, UINT y, UINT z, GxResource *args =
         if (!ar || g_draw_broken) { gfx_list(); return; }
         l->ExecuteIndirect(g_sig_dispatch, 1, ar, ao, NULL, 0);
     } else { l->Dispatch(x, y, z); fw_dispatch(rs, x); }
+    if (nan_watch_on()) nan_dispatch(l, rs);
     if (dump_capturing() && rs->st[ST_CS].shader) {   // GUARDIANS_DUMP_UAV_CS=<hash prefix>: its UAV textures as the GPU holds them after it
         static char want[24] = {1};
         if (want[0] == 1) { want[0] = 0; env_get("GUARDIANS_DUMP_UAV_CS", want, sizeof want); }
@@ -6208,6 +6232,7 @@ static bool rd_present_copy(ID3D12Resource *bb) {
     if (!G.ready || !G.last_sc || !G.last_sc->g || !G.last_sc->g->r) return false;
     DList *l = gfx_list();
     if (!l) return false;
+    if (nan_watch_on()) { nan_present(); l = gfx_list(); }
     dump_present(l, G.last_sc);
     l = gfx_list();
     gp_frame_end(l);
@@ -6257,3 +6282,4 @@ static bool rd_present_copy(ID3D12Resource *bb) {
 }
 
 #include "gx_dump.inl"
+#include "gx_nanwatch.inl"

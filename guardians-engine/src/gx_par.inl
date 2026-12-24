@@ -440,6 +440,7 @@ static int pw_cb(PW &w, const StageState &st, UINT i, CbBind &out, bool *bound) 
         if (!reuse) {
             if (!pw_ring(w, n, &o)) return PN_ROOM;
             title_snapshot(G.ring_cpu + o, res_cpu(cb) + off, n, cb->addr != 0);
+            ring_tail(o, n);
             chk_ring(o, n, res_cpu(cb) + off);
             if (key && cb->addr && n < 2048) w.snaps.put(key, o);
             else if (key) { g_snap_cache.put(key, o); w.snaps.put(kmix(key, w.salt_list), o); }
