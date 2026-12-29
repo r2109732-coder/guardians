@@ -1679,6 +1679,31 @@ static void STDMETHODCALLTYPE ctx_set_srv_min_lod(GxContext *, GxView *v, FLOAT 
     if (v->min_lod != lod) tab_moved();
     v->min_lod = lod;
 }
+// A box of a texture written (UpdateSubresource with a box): only its texels, clipped to the subresource, whole 4x4
+// blocks for block-compressed formats. The game's title font is filled this way, one glyph at a time (game+5f6d88):
+// while these were dropped, the mission and chapter titles between the letterbox bars were drawn from an empty texture.
+static void tex_write_box(GxResource *r, uint8_t *dst, UINT rp, UINT dp, size_t sz, UINT sub, const D3D11_BOX *box, const uint8_t *src,
+                          UINT rowpitch, UINT depthpitch) {
+    UINT fmt = r->dim == 2 ? r->t1.Format : r->dim == 3 ? r->t2.Format : r->t3.Format, bpe, block;
+    fmt_info(fmt, &bpe, &block);
+    static volatile int32_t lg;
+    const int32_t k = __atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED);
+    const bool placed = r->tile || r->pitch;       // title memory in the console's own layout: not written (none seen)
+    if (k <= 4 || (placed && k <= 200))
+        hlog("own: UpdateSubresource of a box: texture %p (dim %u, %ux%u, format %u, tile %u) sub %u, %u..%u x %u..%u%s", (void *)r, r->dim,
+             r->dim == 3 ? r->t2.Width : 0u, r->dim == 3 ? r->t2.Height : 0u, fmt, r->tile, sub, box->left, box->right, box->top, box->bottom,
+             placed ? ": NOT written (tiled title memory)" : "");
+    if (placed || !rp || !dp) return;
+    const UINT x0 = box->left / block * bpe, y0 = box->top / block, z0 = box->front;
+    UINT x1 = (box->right + block - 1) / block * bpe, y1 = (box->bottom + block - 1) / block, z1 = box->back;
+    if (x1 > rp) x1 = rp;
+    if (y1 > dp / rp) y1 = dp / rp;
+    if (z1 > sz / dp) z1 = (UINT)(sz / dp);
+    if (x0 >= x1) return;
+    for (UINT z = z0; z < z1; z++)
+        for (UINT y = y0; y < y1; y++)
+            memcpy(dst + (size_t)z * dp + (size_t)y * rp + x0, src + (size_t)(z - z0) * depthpitch + (size_t)(y - y0) * rowpitch, x1 - x0);
+}
 static void STDMETHODCALLTYPE ctx_update_subresource(GxContext *, GxResource *r, UINT sub, const D3D11_BOX *box, const void *src, UINT rowpitch, UINT depthpitch) {
     par_settle();
     if (!r || !src) return;
@@ -1694,7 +1719,10 @@ static void STDMETHODCALLTYPE ctx_update_subresource(GxContext *, GxResource *r,
         if (x1 > x0) memcpy(dst + x0, src, x1 - x0);
         return;
     }
-    if (box) return;                    // partial texture updates: with the texture work
+    if (box) {
+        tex_write_box(r, dst, rp, dp, sz, sub, box, (const uint8_t *)src, rowpitch, depthpitch);
+        return;
+    }
     UINT rows = rp ? dp / rp : 0, slices = dp ? (UINT)(sz / dp) : 0;
     for (UINT z = 0; z < slices; z++)
         for (UINT y = 0; y < rows; y++)
