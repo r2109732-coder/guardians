@@ -573,6 +573,11 @@ static void STDMETHODCALLTYPE rec_update(GxContext *c, GxResource *r, UINT sub, 
         s->cmds.push_back(cmd);
         return;
     }
+    if (box) {                                     // not seen so far (the title font's glyphs go through the immediate context): one
+        static volatile int32_t lg;                // of these in a list keeps the texture as it was before the others in that list
+        if (__atomic_add_fetch(&lg, 1, __ATOMIC_RELAXED) <= 8)
+            hlog("own: UpdateSubresource of a box on a deferred context: texture %p, sub %u", (void *)r, sub);
+    }
     size_t off; UINT rp, dp;
     size_t whole = res_sub_layout(r, 0xffffffff, &off, &rp, &dp);
     uint8_t *blk = (uint8_t *)malloc(whole ? whole : 1);
